@@ -1,0 +1,304 @@
+import type { EnergyCounterRecord, EnergySampleRecord } from '../domain/models.js';
+import type { SqliteDatabase } from './sqlite.js';
+
+export interface EnergySummaryItem {
+  deviceId: string;
+  channelId: string;
+  deviceName: string;
+  room: string | null;
+  homeId: string;
+  periodKwh: number;
+  avgWatt: number | null;
+  maxWatt: number | null;
+  latestWatt: number | null;
+  latestVoltage: number | null;
+  latestCurrentMa: number | null;
+  latestPf: number | null;
+  lifetimeKwh: number;
+  resetCount: number;
+  lastResetAt: number | null;
+  sampleCount: number;
+}
+
+interface CounterRow {
+  device_id: string;
+  channel_id: string;
+  last_raw_kwh: number;
+  offset_kwh: number;
+  lifetime_kwh: number;
+  reset_count: number;
+  last_reset_at: number | null;
+  updated_at: number;
+}
+
+interface SampleRow {
+  id: number;
+  device_id: string;
+  channel_id: string;
+  watt: number | null;
+  voltage: number | null;
+  current_ma: number | null;
+  pf: number | null;
+  raw_kwh: number | null;
+  delta_kwh: number;
+  lifetime_kwh: number | null;
+  is_reset_detected: number;
+  sampled_at: number;
+}
+
+export class EnergyRepository {
+  constructor(private readonly db: SqliteDatabase) {}
+
+  getCounter(deviceId: string, channelId: string): EnergyCounterRecord | null {
+    const row = this.db.raw
+      .prepare('SELECT * FROM energy_counters WHERE device_id = ? AND channel_id = ?')
+      .get(deviceId, channelId) as unknown as CounterRow | undefined;
+    if (!row) return null;
+    return {
+      deviceId: row.device_id,
+      channelId: row.channel_id,
+      lastRawKwh: row.last_raw_kwh,
+      offsetKwh: row.offset_kwh,
+      lifetimeKwh: row.lifetime_kwh,
+      resetCount: row.reset_count,
+      lastResetAt: row.last_reset_at,
+      updatedAt: row.updated_at
+    };
+  }
+
+  upsertCounter(counter: EnergyCounterRecord): void {
+    this.db.raw
+      .prepare(`
+        INSERT INTO energy_counters (
+          device_id, channel_id, last_raw_kwh, offset_kwh, lifetime_kwh,
+          reset_count, last_reset_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id, channel_id) DO UPDATE SET
+          last_raw_kwh = excluded.last_raw_kwh,
+          offset_kwh = excluded.offset_kwh,
+          lifetime_kwh = excluded.lifetime_kwh,
+          reset_count = excluded.reset_count,
+          last_reset_at = excluded.last_reset_at,
+          updated_at = excluded.updated_at
+      `)
+      .run(
+        counter.deviceId,
+        counter.channelId,
+        counter.lastRawKwh,
+        counter.offsetKwh,
+        counter.lifetimeKwh,
+        counter.resetCount,
+        counter.lastResetAt,
+        counter.updatedAt
+      );
+  }
+
+  insertSample(sample: EnergySampleRecord): number {
+    const res = this.db.raw
+      .prepare(`
+        INSERT INTO energy_samples (
+          device_id, channel_id, watt, voltage, current_ma, pf,
+          raw_kwh, delta_kwh, lifetime_kwh, is_reset_detected, sampled_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        sample.deviceId,
+        sample.channelId,
+        sample.watt,
+        sample.voltage,
+        sample.currentMa,
+        sample.pf,
+        sample.rawKwh,
+        sample.deltaKwh,
+        sample.lifetimeKwh,
+        sample.isResetDetected ? 1 : 0,
+        sample.sampledAt
+      );
+    return Number(res.lastInsertRowid);
+  }
+
+  getSummaryByRange(params: {
+    fromMs: number;
+    toMs: number;
+    deviceId?: string;
+    room?: string;
+    homeId?: string;
+  }): EnergySummaryItem[] {
+    const deviceClauses: string[] = [];
+    const deviceParams: (string | number)[] = [];
+
+    if (params.homeId) {
+      deviceClauses.push('d.home_id = ?');
+      deviceParams.push(params.homeId);
+    }
+    if (params.deviceId) {
+      deviceClauses.push('d.device_id = ?');
+      deviceParams.push(params.deviceId);
+    }
+    if (params.room) {
+      deviceClauses.push('LOWER(COALESCE(d.room, \'\')) = LOWER(?)');
+      deviceParams.push(params.room);
+    }
+
+    const whereSql = deviceClauses.length > 0 ? `AND ${deviceClauses.join(' AND ')}` : '';
+
+    // Combine counters and channels with meter capability so plugs with counters or samples appear
+    const rows = this.db.raw
+      .prepare(`
+        WITH meter_targets AS (
+          SELECT DISTINCT device_id, channel_id FROM energy_counters
+          UNION
+          SELECT DISTINCT device_id, channel_id FROM energy_samples WHERE sampled_at >= ? AND sampled_at <= ?
+        ),
+        agg AS (
+          SELECT
+            device_id,
+            channel_id,
+            SUM(delta_kwh) AS period_kwh,
+            AVG(watt) AS avg_watt,
+            MAX(watt) AS max_watt,
+            COUNT(*) AS sample_count
+          FROM energy_samples
+          WHERE sampled_at >= ? AND sampled_at <= ?
+          GROUP BY device_id, channel_id
+        ),
+        latest_sample AS (
+          SELECT s1.device_id, s1.channel_id, s1.watt, s1.voltage, s1.current_ma, s1.pf
+          FROM energy_samples s1
+          INNER JOIN (
+            SELECT device_id, channel_id, MAX(id) AS max_id
+            FROM energy_samples
+            GROUP BY device_id, channel_id
+          ) s2 ON s1.id = s2.max_id
+        )
+        SELECT
+          mt.device_id,
+          mt.channel_id,
+          COALESCE(NULLIF(TRIM(d.alias), ''), d.model_name, d.device_id) AS device_name,
+          d.room,
+          d.home_id,
+          COALESCE(agg.period_kwh, 0) AS period_kwh,
+          agg.avg_watt,
+          agg.max_watt,
+          ls.watt AS latest_watt,
+          ls.voltage AS latest_voltage,
+          ls.current_ma AS latest_current_ma,
+          ls.pf AS latest_pf,
+          COALESCE(ec.lifetime_kwh, 0) AS lifetime_kwh,
+          COALESCE(ec.reset_count, 0) AS reset_count,
+          ec.last_reset_at,
+          COALESCE(agg.sample_count, 0) AS sample_count
+        FROM meter_targets mt
+        INNER JOIN devices d ON d.device_id = mt.device_id
+        LEFT JOIN agg ON agg.device_id = mt.device_id AND agg.channel_id = mt.channel_id
+        LEFT JOIN latest_sample ls ON ls.device_id = mt.device_id AND ls.channel_id = mt.channel_id
+        LEFT JOIN energy_counters ec ON ec.device_id = mt.device_id AND ec.channel_id = mt.channel_id
+        WHERE 1 = 1 ${whereSql}
+        ORDER BY period_kwh DESC, device_name ASC
+      `)
+      .all(
+        params.fromMs,
+        params.toMs,
+        params.fromMs,
+        params.toMs,
+        ...deviceParams
+      ) as unknown as Array<{
+      device_id: string;
+      channel_id: string;
+      device_name: string;
+      room: string | null;
+      home_id: string;
+      period_kwh: number;
+      avg_watt: number | null;
+      max_watt: number | null;
+      latest_watt: number | null;
+      latest_voltage: number | null;
+      latest_current_ma: number | null;
+      latest_pf: number | null;
+      lifetime_kwh: number;
+      reset_count: number;
+      last_reset_at: number | null;
+      sample_count: number;
+    }>;
+
+    return rows.map((r) => ({
+      deviceId: r.device_id,
+      channelId: r.channel_id,
+      deviceName: r.device_name,
+      room: r.room,
+      homeId: r.home_id,
+      periodKwh: Number(r.period_kwh.toFixed(4)),
+      avgWatt: r.avg_watt !== null ? Number(r.avg_watt.toFixed(2)) : null,
+      maxWatt: r.max_watt !== null ? Number(r.max_watt.toFixed(2)) : null,
+      latestWatt: r.latest_watt,
+      latestVoltage: r.latest_voltage,
+      latestCurrentMa: r.latest_current_ma,
+      latestPf: r.latest_pf,
+      lifetimeKwh: Number(r.lifetime_kwh.toFixed(4)),
+      resetCount: r.reset_count,
+      lastResetAt: r.last_reset_at,
+      sampleCount: r.sample_count
+    }));
+  }
+
+  getSeries(params: {
+    deviceId?: string;
+    channelId?: string;
+    fromMs: number;
+    toMs: number;
+    maxPoints?: number;
+  }): EnergySampleRecord[] {
+    const clauses: string[] = ['sampled_at >= ?', 'sampled_at <= ?'];
+    const qParams: (string | number)[] = [params.fromMs, params.toMs];
+
+    if (params.deviceId) {
+      clauses.push('device_id = ?');
+      qParams.push(params.deviceId);
+    }
+    if (params.channelId) {
+      clauses.push('channel_id = ?');
+      qParams.push(params.channelId);
+    }
+
+    const rows = this.db.raw
+      .prepare(`
+        SELECT * FROM energy_samples
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY sampled_at ASC, id ASC
+      `)
+      .all(...qParams) as unknown as SampleRow[];
+
+    const mapped: EnergySampleRecord[] = rows.map((r) => ({
+      id: r.id,
+      deviceId: r.device_id,
+      channelId: r.channel_id,
+      watt: r.watt,
+      voltage: r.voltage,
+      currentMa: r.current_ma,
+      pf: r.pf,
+      rawKwh: r.raw_kwh,
+      deltaKwh: r.delta_kwh,
+      lifetimeKwh: r.lifetime_kwh,
+      isResetDetected: r.is_reset_detected === 1,
+      sampledAt: r.sampled_at
+    }));
+
+    const maxPoints = params.maxPoints ?? 300;
+    if (mapped.length <= maxPoints || maxPoints <= 2) {
+      return mapped;
+    }
+
+    // Evenly downsample preserving first, last, and reset markers
+    const step = (mapped.length - 1) / (maxPoints - 1);
+    const sampled: EnergySampleRecord[] = [];
+    let lastIdx = -1;
+    for (let i = 0; i < maxPoints; i++) {
+      const idx = Math.min(mapped.length - 1, Math.round(i * step));
+      if (idx !== lastIdx) {
+        sampled.push(mapped[idx]!);
+        lastIdx = idx;
+      }
+    }
+    return sampled;
+  }
+}

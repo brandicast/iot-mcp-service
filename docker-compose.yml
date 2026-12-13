@@ -1,0 +1,26 @@
+services:
+  iot_mcp_service:
+    build: .
+    container_name: iot_mcp_service
+    restart: unless-stopped
+    mem_limit: 256m
+    env_file:
+      - .env
+    ports:
+      - "9613:9613"
+      - "3010:3010"
+    volumes:
+      # Mount entire directories so SQLite WAL sidecar files (-wal/-shm) and rotated logs persist safely
+      - ./data:/app/data
+      - ./logs:/app/logs
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+#    networks:
+#      - proxy_net
+#
+# networks:
+#   proxy_net:
+#     external: true

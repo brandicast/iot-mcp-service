@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IoT MCP Service — Home Control &amp; Telemetry</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="brand-dot" id="sseIndicator" title="SSE Status"></span>
+        <div>
+          <h1>IoT Hub</h1>
+          <span class="subtitle" id="sseLabel">Connecting...</span>
+        </div>
+      </div>
+      <select id="homeSelect" class="select-compact" aria-label="Select Home"></select>
+    </div>
+
+    <div class="topbar-right">
+      <button id="authBtn" class="btn btn-outline" type="button">
+        <span id="authIcon">🔒</span>
+        <span id="authText">唯讀模式 (解鎖控制)</span>
+      </button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="overview" role="tab" aria-selected="true">總覽裝置</button>
+    <button class="tab" data-tab="energy" role="tab" aria-selected="false">用電計量</button>
+    <button class="tab" data-tab="events" role="tab" aria-selected="false">事件與稽核</button>
+    <button class="tab" data-tab="gateway" role="tab" aria-selected="false">裝置與閘道</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: OVERVIEW -->
+    <section id="tab-overview" class="tab-panel active">
+      <div id="alertsBanner" class="alerts-banner hidden"></div>
+
+      <div class="toolbar">
+        <div id="roomChips" class="chip-row"></div>
+        <input
+          id="deviceSearch"
+          class="input-search"
+          type="search"
+          placeholder="搜尋裝置別名、房間或型號..."
+        />
+      </div>
+
+      <div id="scenesBar" class="scenes-bar hidden"></div>
+      <div id="devicesGrid" class="devices-grid"></div>
+    </section>
+
+    <!-- TAB 2: ENERGY METERING -->
+    <section id="tab-energy" class="tab-panel">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">即時總功率</div>
+          <div class="kpi-value" id="kpiLiveWatt">-- W</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">今日用電</div>
+          <div class="kpi-value" id="kpiTodayKwh">-- kWh</div>
+          <div class="kpi-sub" id="kpiTodayCost">--</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">本週用電</div>
+          <div class="kpi-value" id="kpiWeekKwh">-- kWh</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">本月累計</div>
+          <div class="kpi-value" id="kpiMonthKwh">-- kWh</div>
+          <div class="kpi-sub" id="kpiMonthCost">--</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>功率與用電趨勢</h2>
+          <div class="energy-controls">
+            <select id="energyDeviceSelect" class="select-compact"></select>
+            <div class="btn-group" id="seriesRangeGroup">
+              <button class="btn btn-sm active" data-hours="24" type="button">24H</button>
+              <button class="btn btn-sm" data-hours="168" type="button">7D</button>
+              <button class="btn btn-sm" data-hours="720" type="button">30D</button>
+            </div>
+            <label class="price-input-label">
+              電價
+              <input id="priceInput" type="number" step="0.1" min="0" value="4.0" />
+              <span>元/度</span>
+            </label>
+          </div>
+        </div>
+        <div id="energyChartWrap" class="chart-wrap">
+          <svg id="energyChart" viewBox="0 0 800 220" preserveAspectRatio="none"></svg>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>各智慧插座計量明細</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>插座 / 房間</th>
+                <th>功率 (W)</th>
+                <th>電壓 / 電流</th>
+                <th>今日 (kWh)</th>
+                <th>本月 (kWh)</th>
+                <th>設備累計 (Lifetime)</th>
+                <th title="當智慧插座拔插或重新通電導致硬體累計度數歸零時，系統會自動接續原本總度數">計數歸零</th>
+              </tr>
+            </thead>
+            <tbody id="energyTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: EVENTS & AUDIT -->
+    <section id="tab-events" class="tab-panel">
+      <div class="subtab-bar">
+        <button class="btn btn-sm active" data-subtab="stream" type="button">即時事件流</button>
+        <button class="btn btn-sm" data-subtab="audit" type="button">控制稽核紀錄 (Audit)</button>
+      </div>
+
+      <div id="subtab-stream" class="card">
+        <div class="card-header">
+          <h2>事件歷史（30 天保留）</h2>
+          <div class="toolbar-inline">
+            <select id="eventDeviceFilter" class="select-compact">
+              <option value="">全部裝置</option>
+            </select>
+            <select id="eventCapFilter" class="select-compact">
+              <option value="">全部能力</option>
+              <option value="switch">開關 (switch)</option>
+              <option value="motion">移動 (motion)</option>
+              <option value="contact">門窗 (contact)</option>
+              <option value="temperature">溫度 (temperature)</option>
+              <option value="humidity">濕度 (humidity)</option>
+              <option value="air_quality">空氣品質 (air_quality)</option>
+              <option value="power_meter">電力 (power_meter)</option>
+              <option value="device_wakeup">裝置喚醒 (device_wakeup)</option>
+            </select>
+            <button id="refreshEventsBtn" class="btn btn-sm btn-outline" type="button">重新整理</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>時間</th>
+                <th>裝置 / 房間</th>
+                <th>代碼</th>
+                <th>能力</th>
+                <th>摘要</th>
+              </tr>
+            </thead>
+            <tbody id="eventsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="subtab-audit" class="card hidden">
+        <div class="card-header">
+          <h2>控制操作稽核日誌</h2>
+          <button id="refreshAuditBtn" class="btn btn-sm btn-outline" type="button">重新整理</button>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>時間</th>
+                <th>來源 / Client</th>
+                <th>裝置</th>
+                <th>指令</th>
+                <th>狀態</th>
+                <th>訊息</th>
+              </tr>
+            </thead>
+            <tbody id="auditTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: DEVICES & GATEWAY -->
+    <section id="tab-gateway" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>閘道與連線健康度</h2>
+          <button id="syncBtn" class="btn btn-primary" type="button">Sync Devices</button>
+        </div>
+        <div id="healthGrid" class="health-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>裝置別名與房間管理</h2>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Device ID</th>
+                <th>型號 / 電源</th>
+                <th>別名 (Alias)</th>
+                <th>房間 (Room)</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="manageDevicesBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Unlock Modal -->
+  <div id="unlockModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>解鎖控制與管理權限</h3>
+      <p class="modal-desc">請輸入管理密碼以啟用開關控制、別名編輯與閘道同步（預設保留 30 天）。</p>
+      <form id="unlockForm">
+        <input
+          id="unlockPassword"
+          type="password"
+          class="input-full"
+          placeholder="請輸入管理密碼"
+          autocomplete="current-password"
+          required
+        />
+        <div id="unlockError" class="form-error hidden"></div>
+        <div class="modal-actions">
+          <button id="unlockCancelBtn" class="btn btn-outline" type="button">取消</button>
+          <button class="btn btn-primary" type="submit">解鎖</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

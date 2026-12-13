@@ -1,0 +1,29 @@
+{
+  "name": "iot_mcp_service",
+  "version": "1.0.0",
+  "description": "Lightweight IoT MCP Server and RWD Web Dashboard for Philio Z-Wave Gateway and multi-home providers",
+  "type": "module",
+  "main": "dist/index.js",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc && node scripts/copy-web.mjs",
+    "typecheck": "tsc --noEmit",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "test": "vitest run",
+    "probe:gateway": "tsx scripts/probe-gateway.ts",
+    "hash:password": "tsx scripts/hash-password.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2"
+  }
+}
