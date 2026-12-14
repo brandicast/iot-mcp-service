@@ -10,12 +10,14 @@ export const ENERGY_RESET_EPSILON_KWH = 0.005;
 export const ENERGY_RESET_MIN_PREV_KWH = 1.0;
 export const ENERGY_RESET_MAX_NEW_RATIO = 0.1;
 export const ENERGY_RESET_MIN_NEW_FLOOR_KWH = 0.05;
+export const STALE_SAMPLE_TOLERANCE_MS = 5_000;
 
 export interface EnergyRecordResult {
   sample: EnergySampleRecord;
   counter: EnergyCounterRecord | null;
   resetDetected: boolean;
   previousRawKwh?: number;
+  skipped?: boolean;
 }
 
 /**
@@ -38,6 +40,31 @@ export class EnergyTotalizer {
 
     return this.db.transaction(() => {
       const existing = this.energyRepo.getCounter(deviceId, channelId);
+
+      if (existing && sampledAt < existing.updatedAt - STALE_SAMPLE_TOLERANCE_MS) {
+        const rawKwh =
+          meter.kwh !== undefined && Number.isFinite(meter.kwh)
+            ? Number(meter.kwh.toFixed(4))
+            : null;
+        return {
+          sample: {
+            deviceId,
+            channelId,
+            watt: meter.watt ?? null,
+            voltage: meter.voltage ?? null,
+            currentMa: meter.currentMa ?? null,
+            pf: meter.pf ?? null,
+            rawKwh,
+            deltaKwh: 0,
+            lifetimeKwh: existing.lifetimeKwh,
+            isResetDetected: false,
+            sampledAt
+          },
+          counter: existing,
+          resetDetected: false,
+          skipped: true
+        };
+      }
 
       if (meter.kwh === undefined || !Number.isFinite(meter.kwh)) {
         const sample: EnergySampleRecord = {

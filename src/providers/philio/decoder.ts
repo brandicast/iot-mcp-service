@@ -105,22 +105,53 @@ export function normalizeBattery(battery: number | undefined | null): {
   return { powerSource: 'unknown', batteryLevel: null, lowBattery: false };
 }
 
+export function isCorruptedPhilioMeter(raw: RawPhilioMeter | undefined): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const hasImpossiblePf =
+    typeof raw.pf === 'number' && Number.isFinite(raw.pf) && raw.pf > 10_000;
+  if (!hasImpossiblePf) return false;
+  const voltageZero = raw.voltage === undefined || raw.voltage === 0;
+  const currentZero = raw.current === undefined || raw.current === 0;
+  const wattStuck = raw.watt === undefined || raw.watt <= 1;
+  return voltageZero && currentZero && wattStuck;
+}
+
 export function decodeMeter(raw: RawPhilioMeter | undefined): NormalizedMeterData | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
+  if (!raw || typeof raw !== 'object' || isCorruptedPhilioMeter(raw)) return undefined;
   const out: NormalizedMeterData = {};
-  if (typeof raw.watt === 'number' && Number.isFinite(raw.watt)) {
+  if (
+    typeof raw.watt === 'number' &&
+    Number.isFinite(raw.watt) &&
+    raw.watt >= 0 &&
+    raw.watt <= 1_000_000
+  ) {
     out.watt = Number((raw.watt * 0.1).toFixed(2));
   }
-  if (typeof raw.voltage === 'number' && Number.isFinite(raw.voltage)) {
+  if (
+    typeof raw.voltage === 'number' &&
+    Number.isFinite(raw.voltage) &&
+    raw.voltage >= 5_000 &&
+    raw.voltage <= 30_000
+  ) {
     out.voltage = Number((raw.voltage * 0.01).toFixed(2));
   }
-  if (typeof raw.current === 'number' && Number.isFinite(raw.current)) {
+  if (
+    typeof raw.current === 'number' &&
+    Number.isFinite(raw.current) &&
+    raw.current >= 0 &&
+    raw.current <= 100_000
+  ) {
     out.currentMa = Math.round(raw.current);
   }
-  if (typeof raw.pf === 'number' && Number.isFinite(raw.pf)) {
+  if (
+    typeof raw.pf === 'number' &&
+    Number.isFinite(raw.pf) &&
+    raw.pf >= 0 &&
+    raw.pf <= 10_000
+  ) {
     out.pf = Number((raw.pf * 0.01).toFixed(2));
   }
-  if (typeof raw.kwh === 'number' && Number.isFinite(raw.kwh)) {
+  if (typeof raw.kwh === 'number' && Number.isFinite(raw.kwh) && raw.kwh >= 0) {
     out.kwh = Number((raw.kwh * 0.01).toFixed(4));
   }
   return Object.keys(out).length > 0 ? out : undefined;
@@ -398,12 +429,18 @@ export function decodeEventLogEntry(params: {
 
   const bat = normalizeBattery(entry.battery);
   const known = EVENT_CODES[eventCodeNum];
+  const isMeterEvent =
+    eventCodeNum === 4804 ||
+    eventCodeNum === 4810 ||
+    eventCodeNum === 4811 ||
+    eventCodeNum === 4812 ||
+    eventCodeNum === 4121;
   let capability: Capability = known?.capability ?? 'unknown';
   let summary = known?.description ?? `unknown_${eventCodeStr}`;
   let numericValue: number | null = null;
   let unit: string | null = null;
   let stateText: string | null = null;
-  let meter = decodeMeter(entry.meter);
+  let meter = isMeterEvent ? decodeMeter(entry.meter) : undefined;
 
   if (eventCodeNum === 4101) {
     stateText = 'triggered';
@@ -471,14 +508,14 @@ export function decodeEventLogEntry(params: {
       stateText = `${numericValue}${unit ? ` ${unit}` : ''}`;
       summary = `${known?.description ?? 'Sensor report'}: ${stateText}`;
     }
-  } else if (
-    eventCodeNum === 4804 ||
-    eventCodeNum === 4810 ||
-    eventCodeNum === 4811 ||
-    eventCodeNum === 4812 ||
-    eventCodeNum === 4121
-  ) {
-    if (meter) {
+  } else if (isMeterEvent) {
+    if (isCorruptedPhilioMeter(entry.meter)) {
+      meter = undefined;
+      numericValue = null;
+      unit = null;
+      stateText = null;
+      summary = `${known?.description ?? 'Meter'}: ignored corrupted gateway meter payload`;
+    } else if (meter) {
       numericValue = meter.watt ?? meter.kwh ?? meter.voltage ?? meter.currentMa ?? meter.pf ?? null;
       unit =
         meter.watt !== undefined
@@ -494,17 +531,33 @@ export function decodeEventLogEntry(params: {
                   : null;
       stateText = numericValue !== null && unit ? `${numericValue} ${unit}` : 'meter';
       summary = `${known?.description ?? 'Meter'}: ${stateText}`;
-    } else if (entry.sensorValue !== undefined) {
+    } else if (entry.meter === undefined && entry.sensorValue !== undefined) {
       const decoded = decodeSensorValue(22, entry.sensorValue, entry.dataUnit);
       numericValue = decoded.value;
       unit = decoded.unit;
       stateText = numericValue !== null && unit ? `${numericValue} ${unit}` : null;
       summary = `${known?.description ?? 'Meter'}: ${stateText ?? entry.sensorValue}`;
-      if (eventCodeNum === 4810 && numericValue !== null) meter = { voltage: numericValue };
-      else if (eventCodeNum === 4811 && numericValue !== null) meter = { currentMa: numericValue };
-      else if (eventCodeNum === 4812 && numericValue !== null) meter = { pf: numericValue };
-      else if (eventCodeNum === 4804 && entry.dataUnit === 5 && numericValue !== null) meter = { watt: numericValue };
-      else if (eventCodeNum === 4804 && entry.dataUnit === 9 && numericValue !== null) meter = { kwh: numericValue };
+      if (
+        eventCodeNum === 4810 &&
+        numericValue !== null &&
+        numericValue >= 50 &&
+        numericValue <= 300
+      ) {
+        meter = { voltage: numericValue };
+      } else if (eventCodeNum === 4811 && numericValue !== null && numericValue >= 0) {
+        meter = { currentMa: numericValue };
+      } else if (
+        eventCodeNum === 4812 &&
+        numericValue !== null &&
+        numericValue >= 0 &&
+        numericValue <= 100
+      ) {
+        meter = { pf: numericValue };
+      } else if (eventCodeNum === 4804 && entry.dataUnit === 5 && numericValue !== null && numericValue >= 0) {
+        meter = { watt: numericValue };
+      } else if (eventCodeNum === 4804 && entry.dataUnit === 9 && numericValue !== null && numericValue >= 0) {
+        meter = { kwh: numericValue };
+      }
     }
   } else if (
     eventCodeNum === 5001 ||

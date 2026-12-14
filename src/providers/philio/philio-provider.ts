@@ -360,11 +360,17 @@ export class PhilioProvider implements IoTProvider {
     }
 
     const log = Array.isArray(res.eventLog) ? res.eventLog : [];
+    const sorted = [...log].sort((a, b) => {
+      const tsA = (a.timeStamp ?? 0) * 1000 + (a.timeStamp_ms ?? 0);
+      const tsB = (b.timeStamp ?? 0) * 1000 + (b.timeStamp_ms ?? 0);
+      if (tsA !== tsB) return tsA - tsB;
+      return (a.sequence ?? 0) - (b.sequence ?? 0);
+    });
     const now = Date.now();
-    for (const entry of log) {
+    for (const entry of sorted) {
       this.handleTcpEvent(this.gatewayMac, entry, now);
     }
-    return log.length;
+    return sorted.length;
   }
 
   getHealth(): ProviderHealthStatus {

@@ -284,4 +284,55 @@ describe('EnergyTotalizer & Retention Policy', () => {
 
     db.close();
   });
+
+  it('skips out-of-order historical samples without false resets and does not cap legitimate high-power appliances', () => {
+    const { db, energyRepo, energyTotalizer, eventRepo } = setupDb();
+    const deviceId = 'philio:001122334455:260';
+    const baseTime = Date.now() - 3_600_000;
+
+    // 1. Record current baseline at baseTime + 60s
+    const baseline = energyTotalizer.record({
+      deviceId,
+      channelId: '0',
+      meter: { watt: 50, kwh: 20.0 },
+      sampledAt: baseTime + 60_000
+    });
+    expect(baseline.skipped).toBeUndefined();
+    expect(baseline.counter?.lifetimeKwh).toBe(20.0);
+
+    // 2. Out-of-order historical replay (>5s older than counter updatedAt) must be skipped
+    const stale = energyTotalizer.record({
+      deviceId,
+      channelId: '0',
+      meter: { watt: 1, kwh: 0.4 },
+      sampledAt: baseTime
+    });
+    expect(stale.skipped).toBe(true);
+    expect(stale.resetDetected).toBe(false);
+    expect(stale.sample.deltaKwh).toBe(0);
+    expect(energyRepo.getCounter(deviceId, '0')?.resetCount).toBe(0);
+    expect(energyRepo.getCounter(deviceId, '0')?.lifetimeKwh).toBe(20.0);
+
+    // 3. Legitimate high-power appliance (e.g. 2000W heater running 1 hour -> +2.0 kWh)
+    const heater = energyTotalizer.record({
+      deviceId,
+      channelId: '0',
+      meter: { watt: 2000, kwh: 22.0 },
+      sampledAt: baseTime + 3_660_000
+    });
+    expect(heater.skipped).toBeUndefined();
+    expect(heater.sample.deltaKwh).toBe(2.0);
+    expect(heater.counter?.lifetimeKwh).toBe(22.0);
+
+    expect(eventRepo.queryEvents({ eventCode: 'meter_reset' })).toHaveLength(0);
+    const summary = energyRepo.getSummaryByRange({
+      fromMs: baseTime - 10_000,
+      toMs: baseTime + 4_000_000,
+      deviceId
+    });
+    expect(summary[0]!.periodKwh).toBe(2.0);
+    expect(summary[0]!.latestWatt).toBe(2000);
+
+    db.close();
+  });
 });

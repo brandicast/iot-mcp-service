@@ -163,13 +163,22 @@ export class EnergyRepository {
           GROUP BY device_id, channel_id
         ),
         latest_sample AS (
-          SELECT s1.device_id, s1.channel_id, s1.watt, s1.voltage, s1.current_ma, s1.pf
-          FROM energy_samples s1
-          INNER JOIN (
-            SELECT device_id, channel_id, MAX(id) AS max_id
+          SELECT device_id, channel_id, watt, voltage, current_ma, pf
+          FROM (
+            SELECT
+              device_id,
+              channel_id,
+              watt,
+              voltage,
+              current_ma,
+              pf,
+              ROW_NUMBER() OVER (
+                PARTITION BY device_id, channel_id
+                ORDER BY sampled_at DESC, id DESC
+              ) AS rn
             FROM energy_samples
-            GROUP BY device_id, channel_id
-          ) s2 ON s1.id = s2.max_id
+          )
+          WHERE rn = 1
         )
         SELECT
           mt.device_id,

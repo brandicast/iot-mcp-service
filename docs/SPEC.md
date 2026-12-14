@@ -338,12 +338,13 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
    - `dataUnit === 1`（0.1°C）：`sensorValue * 0.1`。
 2. **照度轉換（`eventCode = 4802`，`funcType = 12`）**：
    - `dataUnit === 3`：單位為 `%`；`dataUnit === 4`（或其他非 3 值）：單位為 `lux`。
-3. **電表數值換算（`meter` 物件與 `eventCode = 4804/4810/4811/4812`，SDK 6.5 / 8.4 節）**：
-   - `watt`（unit `5`）：`raw * 0.1`（W）
-   - `voltage`（unit `6`）：`raw * 0.01`（V）
-   - `current`（unit `7`）：`raw * 1`（mA，可同步提供 `A`）
-   - `pf`（unit `8`）：`raw * 0.01`（%）
-   - `kwh`（unit `9`）：`raw * 0.01`（kWh）
+3. **電表數值換算與異常欄位過濾（`meter` 物件與 `eventCode = 4804/4810/4811/4812`，SDK 6.5 / 8.4 節）**：
+   - `watt`（unit `5`）：`raw * 0.1`（W，合理範圍 `0–100,000 W`）
+   - `voltage`（unit `6`）：`raw * 0.01`（V，合理範圍 `50–300 V`，過濾無效 `0 V` 或殘留低值）
+   - `current`（unit `7`）：`raw * 1`（mA，合理範圍 `0–100,000 mA`）
+   - `pf`（unit `8`）：`raw * 0.01`（%，合理範圍 `0–100%`，過濾 Gateway 未初始化溢位值如 `44494`）
+   - `kwh`（unit `9`）：`raw * 0.01`（kWh，`>= 0`）
+   - **損毀封包與非電表事件防呆**：若偵測到 Gateway 韌體異常結構（`pf > 10000` 且 `voltage == 0`、`current == 0`、`watt <= 1`，如 PAN03 混寫即時功率與累計度數之情況），整組 `meter` 視為損毀並略過計量；同時非電表狀態事件（`5001`/`5002`/`5102`/`9999`）不重覆解析附帶的快取 `meter` 物件。
 4. **空氣品質與環境感測單位（SDK v0.39 第 8.4 / 8.6 節）**：
    - `dataUnit === 10`：`ppm`（`funcType = 19` CO2 Sensor，`eventCode = 4805`）
    - `dataUnit === 11`：`ppbv`（`funcType = 37` Air Sensor / TVOC，`eventCode = 4806`）
@@ -411,8 +412,9 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
 
 本服務實作 **Monotonic Counter Reset Compensation** 機制（單一交易內原子更新 `energy_counters` 與寫入 `energy_samples`）：
 
-1. 將硬體回報原始值正規化：`new_raw = meter.kwh * 0.01`（單位 `kWh`）。
-2. 讀取該 `(device_id, channel_id)` 的 `energy_counters` 紀錄：
+1. 將硬體回報原始值正規化：`new_raw = meter.kwh * 0.01`（單位 `kWh`）。不對單次瓦數或用電增加率設低功率上限，確保高功率家電（如吹風機、電暖器）正常計入。
+2. **時序亂序防呆（Stale Sample Guard）**：若進來的樣本 `sampledAt < energy_counters.updated_at - 5000ms`（例如補抓早期緩衝區歷史事件），直接略過不更新 `energy_counters` 也不寫入 `energy_samples`，避免歷史重放逆轉單調計數器或觸發假歸零；`catchUpEvents()` 亦先依時間戳遞增排序後再送入管線。
+3. 讀取該 `(device_id, channel_id)` 的 `energy_counters` 紀錄：
    - **首次建立（尚無紀錄）**：
      - `last_raw_kwh = new_raw`、`offset_kwh = 0`、`lifetime_kwh = new_raw`、`delta_kwh = 0`（僅作基準點，避免把插座歷史舊累積算成當日用電）。
    - **正常遞增（`new_raw >= last_raw_kwh - EPSILON`，`EPSILON = 0.005`）**：
@@ -427,8 +429,8 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
        - `reset_count += 1`、`last_reset_at = now`、`is_reset_detected = 1`
        - 同步寫入一筆系統事件 `meter_reset` 記錄前後數值，供 Dashboard 與 MCP 提示使用者。
      - 若未達上述門檻（屬雜訊回落或部分抖動），則維持既有 `last_raw_kwh` 與 `lifetime_kwh` 不變，該筆樣本記 `delta_kwh = 0`、`is_reset_detected = 0`。
-3. **期間用電統計原則**：
-   - **今日 / 本週 / 本月 / 自訂區間用電量** 一律透過 `SUM(delta_kwh)` 計算，確保任何斷電重啟均不影響區間用電統計正確性；**設備累計總用電** 則顯示 `lifetime_kwh`。
+4. **期間用電統計原則**：
+   - **今日 / 本週 / 本月 / 自訂區間用電量** 一律透過 `SUM(delta_kwh)` 計算，確保任何斷電重啟均不影響區間用電統計正確性；**設備累計總用電** 則顯示 `lifetime_kwh`；最新即時功率與電壓／電流依 `sampled_at DESC, id DESC` 選取最新樣本。
 
 ### 6.4 資料保留策略（Retention Policy）
 
