@@ -1,0 +1,29 @@
+# Dependencies & local build artifacts
+node_modules/
+dist/
+coverage/
+.vitest/
+
+# Git, agent & OS artifacts
+.git/
+.gitignore
+.agents/
+.DS_Store
+Thumbs.db
+
+# Environment files & secrets
+.env
+.env.*
+
+# Runtime data & logs
+data/
+logs/
+*.log
+
+# Tests, docs, and local references not needed in image build
+tests/
+docs/
+reference/
+vitest.config.ts
+README.md
+docker-compose.yml

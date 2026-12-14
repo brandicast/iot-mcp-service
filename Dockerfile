@@ -32,7 +32,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
 
-RUN mkdir -p /app/data /app/logs && chown -R node:node /app
+RUN mkdir -p /app/data /app/logs && chown -R node:node /app/data /app/logs
 
 USER node
 
