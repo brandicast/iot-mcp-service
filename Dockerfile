@@ -11,8 +11,13 @@ COPY tsconfig.json ./
 COPY scripts ./scripts
 COPY src ./src
 COPY web ./web
+COPY build-version.json* ./
 
-RUN npm run build
+ARG BUILD_FREEZE=1
+ARG BUILD_SEQ=
+ARG BUILD_VERSION=
+
+RUN BUILD_FREEZE="$BUILD_FREEZE" BUILD_SEQ="$BUILD_SEQ" BUILD_VERSION="$BUILD_VERSION" npm run build
 
 # =============================================================================
 # Stage 2: Minimal Alpine Runtime (< 200 MB target, 60-120 MB RAM)

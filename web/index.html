@@ -3,7 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#1d3d5e" />
   <title>IoT MCP Service — Home Control &amp; Telemetry</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -12,7 +16,10 @@
       <div class="brand">
         <span class="brand-dot" id="sseIndicator" title="SSE Status"></span>
         <div>
-          <h1>IoT Hub</h1>
+          <div class="brand-title-row">
+            <h1>IoT Hub</h1>
+            <span class="version-badge" id="appVersion" title="系統版本與建置編號"></span>
+          </div>
           <span class="subtitle" id="sseLabel">Connecting...</span>
         </div>
       </div>
@@ -219,6 +226,12 @@
       </div>
     </section>
   </main>
+
+  <footer class="app-footer">
+    <span>IoT MCP Service</span>
+    <span class="footer-sep">·</span>
+    <code id="footerVersion" class="footer-version">--</code>
+  </footer>
 
   <!-- Unlock Modal -->
   <div id="unlockModal" class="modal-backdrop hidden" role="dialog" aria-modal="true">

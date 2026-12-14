@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="navyBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d3d5e" />
+      <stop offset="100%" stop-color="#0f2236" />
+    </linearGradient>
+    <linearGradient id="goldEdge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#d9c894" />
+      <stop offset="100%" stop-color="#9d8c56" />
+    </linearGradient>
+    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Deep Navy rounded badge with Warm Gold frame -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#navyBg)" stroke="url(#goldEdge)" stroke-width="2.5" />
+
+  <!-- Subtle radial telemetry glow -->
+  <circle cx="32" cy="40" r="14" fill="url(#coreGlow)" />
+
+  <!-- Warm Gold wireless signal arcs -->
+  <path
+    d="M21 20 A16 16 0 0 1 43 20"
+    fill="none"
+    stroke="url(#goldEdge)"
+    stroke-width="2.4"
+    stroke-linecap="round"
+    opacity="0.72"
+  />
+  <path
+    d="M25.5 24.5 A10 10 0 0 1 38.5 24.5"
+    fill="none"
+    stroke="#d9c894"
+    stroke-width="2.6"
+    stroke-linecap="round"
+  />
+
+  <!-- Ice Blue smart-home roofline & body -->
+  <path
+    d="M15 35 L32 21 L49 35"
+    fill="none"
+    stroke="#b8d0ed"
+    stroke-width="3.4"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M21 34.5 V47.5 A2 2 0 0 0 23 49.5 H41 A2 2 0 0 0 43 47.5 V34.5"
+    fill="rgba(184, 208, 237, 0.14)"
+    stroke="#b8d0ed"
+    stroke-width="3"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Emerald online hub telemetry core -->
+  <circle cx="32" cy="40" r="4.2" fill="#34d399" stroke="#0f2236" stroke-width="1.2" />
+</svg>

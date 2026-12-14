@@ -9,6 +9,7 @@ import { AppError, AuthError, NotFoundError, ValidationError } from '../shared/e
 import type { Logger } from '../shared/logger.js';
 import { toEpochMs } from '../shared/time.js';
 import { assertSafeIdentifier } from '../shared/validation.js';
+import { loadBuildInfo } from '../shared/version.js';
 import type { DeviceRepository } from '../storage/device-repo.js';
 import {
   buildClearCookieHeader,
@@ -76,6 +77,8 @@ const DASHBOARD_PRINCIPAL: AuthPrincipal = {
 };
 
 export function createApiRouter(deps: ApiRouterDeps) {
+  const buildInfo = loadBuildInfo();
+
   return async (req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> => {
     const method = (req.method || 'GET').toUpperCase();
     const path = url.pathname;
@@ -96,6 +99,8 @@ export function createApiRouter(deps: ApiRouterDeps) {
         const health = deps.queryService.getHealth();
         sendJson(res, 200, {
           ...health,
+          version: buildInfo.version,
+          buildInfo,
           sseClients: deps.sseBroker.clientCount
         });
         return true;

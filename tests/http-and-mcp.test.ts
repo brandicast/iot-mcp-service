@@ -188,7 +188,38 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     // 1. Static dashboard & unauthenticated read APIs work (Scheme B)
     const htmlRes = await fetch(`${baseUrl}/`);
     expect(htmlRes.status).toBe(200);
-    expect(await htmlRes.text()).toContain('IoT Hub');
+    const htmlText = await htmlRes.text();
+    expect(htmlText).toContain('IoT Hub');
+    expect(htmlText).toContain('/favicon.svg');
+    expect(htmlText).toContain('id="appVersion"');
+
+    const favSvg = await fetch(`${baseUrl}/favicon.svg`);
+    expect(favSvg.status).toBe(200);
+    expect(favSvg.headers.get('content-type')).toContain('image/svg+xml');
+    const svgText = await favSvg.text();
+    expect(svgText).toContain('#1d3d5e');
+    expect(svgText).toContain('#b8d0ed');
+    expect(svgText).toContain('#9d8c56');
+
+    const favIco = await fetch(`${baseUrl}/favicon.ico`);
+    expect(favIco.status).toBe(200);
+    expect(favIco.headers.get('content-type')).toContain('image/x-icon');
+    expect((await favIco.arrayBuffer()).byteLength).toBeGreaterThan(100);
+
+    const favPng = await fetch(`${baseUrl}/apple-touch-icon.png`);
+    expect(favPng.status).toBe(200);
+    expect(favPng.headers.get('content-type')).toContain('image/png');
+    const pngBytes = new Uint8Array(await favPng.arrayBuffer());
+    expect(Array.from(pngBytes.slice(0, 4))).toEqual([137, 80, 78, 71]);
+
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    expect(healthRes.status).toBe(200);
+    const healthBody = (await healthRes.json()) as {
+      version?: string;
+      buildInfo?: { version: string; semver: string; buildDate: string; buildSeq: number };
+    };
+    expect(healthBody.version).toMatch(/^v\d+\.\d+\.\d+\+(\d{8}\.\d{2}|dev)$/);
+    expect(healthBody.buildInfo?.version).toBe(healthBody.version);
 
     const devRes = await fetch(`${baseUrl}/api/devices`);
     expect(devRes.status).toBe(200);

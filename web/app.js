@@ -21,6 +21,8 @@ const state = {
 const els = {
   sseIndicator: document.getElementById('sseIndicator'),
   sseLabel: document.getElementById('sseLabel'),
+  appVersion: document.getElementById('appVersion'),
+  footerVersion: document.getElementById('footerVersion'),
   homeSelect: document.getElementById('homeSelect'),
   authBtn: document.getElementById('authBtn'),
   authIcon: document.getElementById('authIcon'),
@@ -116,6 +118,28 @@ async function ensureUnlockedOrPrompt(actionFn) {
   els.unlockPassword.value = '';
   els.unlockModal.classList.remove('hidden');
   els.unlockPassword.focus();
+}
+
+function applyVersionUi(version, buildInfo) {
+  const label = version || '';
+  if (els.appVersion) {
+    els.appVersion.textContent = label;
+    if (buildInfo?.builtAt) {
+      els.appVersion.title = `系統版本 ${label} · 建置時間 ${formatTime(buildInfo.builtAt)}`;
+    }
+  }
+  if (els.footerVersion) {
+    els.footerVersion.textContent = label || '--';
+  }
+}
+
+async function loadAppVersion() {
+  try {
+    const health = await apiJson('/api/health');
+    applyVersionUi(health.version, health.buildInfo);
+  } catch {
+    // Keep UI resilient if initial health probe fails
+  }
 }
 
 async function refreshAuthStatus() {
@@ -565,6 +589,7 @@ function renderAuditTable() {
 
 async function loadGatewayTab() {
   state.health = await apiJson('/api/health');
+  applyVersionUi(state.health.version, state.health.buildInfo);
   const providers = state.health.providers || [];
   els.healthGrid.innerHTML = providers.length
     ? providers
@@ -871,7 +896,7 @@ els.unlockForm.addEventListener('submit', async (e) => {
 });
 
 async function init() {
-  await Promise.all([refreshAuthStatus(), loadOverviewData()]);
+  await Promise.all([refreshAuthStatus(), loadOverviewData(), loadAppVersion()]);
   connectSse();
 
   // Auto-refresh active view every 15s while tab is visible (no manual browser refresh needed)

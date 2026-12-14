@@ -70,12 +70,36 @@ body {
   gap: 10px;
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .brand h1 {
   margin: 0;
   font-size: 1.08rem;
   font-weight: 700;
   letter-spacing: 0.02em;
   color: var(--ice-blue);
+}
+
+.version-badge {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.68rem;
+  line-height: 1.3;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(15, 34, 54, 0.72);
+  border: 1px solid rgba(157, 140, 86, 0.5);
+  color: var(--gold-soft);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+.version-badge:empty {
+  display: none;
 }
 
 .subtitle {
@@ -733,4 +757,22 @@ body {
   font-size: 0.86rem;
   z-index: 60;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.app-footer {
+  max-width: 1280px;
+  margin: 12px auto 24px;
+  padding: 14px 18px 0;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.footer-version {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--ice-blue);
 }
