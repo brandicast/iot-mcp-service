@@ -157,6 +157,9 @@ export class PhilioCgiClient {
     memusage: string | null;
     swVersion: string | null;
     gatewayName: string | null;
+    socketAddr: string | null;
+    socketPort: string | null;
+    socketSec: string | null;
   }> {
     const cleanText = (raw: string): string =>
       raw
@@ -174,14 +177,18 @@ export class PhilioCgiClient {
       }
     };
 
-    const [uptime, memusage, swVersion, gatewayName] = await Promise.all([
-      safeGet('uptime'),
-      safeGet('memusage'),
-      safeGet('getswversion'),
-      safeGet('getgatewayname')
-    ]);
+    const [uptime, memusage, swVersion, gatewayName, socketAddr, socketPort, socketSec] =
+      await Promise.all([
+        safeGet('uptime'),
+        safeGet('memusage'),
+        safeGet('getswversion'),
+        safeGet('getgatewayname'),
+        safeGet('getsocketaddr'),
+        safeGet('getsocketport'),
+        safeGet('getsocketsec')
+      ]);
 
-    return { uptime, memusage, swVersion, gatewayName };
+    return { uptime, memusage, swVersion, gatewayName, socketAddr, socketPort, socketSec };
   }
 
   private async requestText(url: string, init: RequestInit): Promise<string> {

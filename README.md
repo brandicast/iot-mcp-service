@@ -164,3 +164,21 @@ docker compose up -d --build
 
 - [系統需求與架構規格書（docs/SPEC.md）](./docs/SPEC.md)
 - [MCP Client 整合指南（docs/MCP_CLIENT_INTEGRATION.md）](./docs/MCP_CLIENT_INTEGRATION.md)
+- [Philio PSC03 Gateway / PAN03 電表異常技術報告（docs/PHILIO_PAN03_METER_ISSUE_REPORT.md）](./docs/PHILIO_PAN03_METER_ISSUE_REPORT.md)
+
+---
+
+## 已知硬體相容性註記（Philio PAN03）
+
+在實機環境（`PSC03` Gateway `1.133.597` 搭配 `PAN03` `0101010F` `App v1.15`）觀察到 Gateway 回傳的 `meter` 物件出現異常結構（`pf: 44494`、`voltage: 0`、`current: 0`、`watt: 1`），且 Gateway 會將即時功率（`0.01 W`）與累計度數（`0.01 kWh`）輪流覆寫進同一個 `meter.kwh` 欄位（`eventCode: 4804`、`dataUnit: 9`）。
+
+為避免誤將此跳動當成斷電歸零造成用電度數灌水，同時在不做定期輪詢、維持裝置主動回報的前提下恢復該插座的即時瓦數與月用電統計，本服務採取以下「**事件驅動分流（從啟動當下開始計算）**」策略：
+
+1. **過濾歷史／損毀結構**：[decoder.ts](./src/providers/philio/decoder.ts) 偵測到此異常結構時不直接採信其原始 `meter` 數值，也不回放啟動前 Gateway 緩衝區的舊混淆事件。
+2. **啟動單次基準校準**：服務啟動 `syncDevices()` 時，若偵測到裝置具備此異常結構，會依序呼叫一次 `getmeter(val: 0)` 與 `getmeter(val: 2)` 取得當下的真實累計度數（`kWh`）與即時功率（`W`）作為起算基準（當日 delta 從 `0` 起算）。
+3. **平常零輪詢被動分流**：之後裝置主動透過 TCP `9613` 推播 `4804` 事件時（設值為 `X = meter.kwh * 0.01`）：
+   - `X < 目前基準 kWh`：必為即時功率 `X W`（**0 次** Gateway 查詢，直接更新即時瓦數）。
+   - `X ≈ 目前基準 kWh`：確認累計度數未變（**0 次** Gateway 查詢）。
+   - `X > 目前基準 kWh`（例如接上吹風機／電暖器等高負載，或真正累積電量增加）：僅於該瞬間補發一次 `getmeter(val: 0)` 向 Gateway 核對真實 `kWh`，藉此精準區分「高功率負載」與「實際用電增量」。
+
+詳細實測紀錄、原始 Payload 證據與版本資訊請參閱 [docs/PHILIO_PAN03_METER_ISSUE_REPORT.md](./docs/PHILIO_PAN03_METER_ISSUE_REPORT.md)。

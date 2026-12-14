@@ -9,6 +9,7 @@ import type {
 import type { IoTProvider, ProviderEventSink } from '../../domain/provider.js';
 import { GatewayError } from '../../shared/errors.js';
 import type { Logger } from '../../shared/logger.js';
+import { toEpochMs } from '../../shared/time.js';
 import { normalizeMac } from '../../shared/validation.js';
 import { PhilioCgiClient } from './cgi-client.js';
 import { PhilioCommandQueue } from './command-queue.js';
@@ -16,8 +17,10 @@ import type { PhilioConfig } from './config.js';
 import {
   decodeDeviceSnapshot,
   decodeEventLogEntry,
+  isCorruptedPhilioMeter,
   parseJsonGetAllMetadata,
   type GatewayMetadata,
+  type RawPhilioDevice,
   type RawPhilioEventLogEntry
 } from './decoder.js';
 import { PhilioTcpReceiver } from './tcp-receiver.js';
@@ -28,6 +31,18 @@ export interface PhilioProviderDeps {
   cgiClient?: PhilioCgiClient;
   commandQueue?: PhilioCommandQueue;
   postSwitchRefreshDelayMs?: number;
+  corruptedMeterPollDelayMs?: number;
+  corruptedMeterVerifyCooldownMs?: number;
+}
+
+interface CorruptedMeterState {
+  channelId: string;
+  lastTrueKwh: number;
+  lastWatt: number | null;
+  lastCalibratedAt: number;
+  lastVerifyAt: number;
+  verifyInFlight: boolean;
+  suppressEventsUntilMs: number;
 }
 
 /**
@@ -43,6 +58,9 @@ export class PhilioProvider implements IoTProvider {
   private readonly queue: PhilioCommandQueue;
   private readonly tcpReceiver: PhilioTcpReceiver;
   private readonly postSwitchRefreshDelayMs: number;
+  private readonly corruptedMeterPollDelayMs: number;
+  private readonly corruptedMeterVerifyCooldownMs: number;
+  private readonly corruptedMeterState = new Map<number, CorruptedMeterState>();
 
   private eventSink: ProviderEventSink | null = null;
   private gatewayMac = '000000000000';
@@ -52,7 +70,11 @@ export class PhilioProvider implements IoTProvider {
   private gatewayUptime: string | null = null;
   private gatewayMemusage: string | null = null;
   private gatewayName: string | null = null;
+  private gatewaySocketAddr: string | null = null;
+  private gatewaySocketPort: string | null = null;
+  private gatewaySocketSec: string | null = null;
   private lastSyncAt: number | null = null;
+  private lastCheckAt: number | null = null;
   private lastError: string | null = null;
   private lastEventSeq = 0;
   private cachedMetadata: GatewayMetadata = {
@@ -92,6 +114,8 @@ export class PhilioProvider implements IoTProvider {
       onEvent: (mac, entry, receivedAtMs) => this.handleTcpEvent(mac, entry, receivedAtMs)
     });
     this.postSwitchRefreshDelayMs = deps.postSwitchRefreshDelayMs ?? 500;
+    this.corruptedMeterPollDelayMs = deps.corruptedMeterPollDelayMs ?? 1500;
+    this.corruptedMeterVerifyCooldownMs = deps.corruptedMeterVerifyCooldownMs ?? 15_000;
   }
 
   setEventSink(sink: ProviderEventSink): void {
@@ -157,6 +181,9 @@ export class PhilioProvider implements IoTProvider {
       this.gatewayMemusage = status.memusage;
       if (status.swVersion) this.gatewayFw = status.swVersion;
       this.gatewayName = status.gatewayName;
+      this.gatewaySocketAddr = status.socketAddr;
+      this.gatewaySocketPort = status.socketPort;
+      this.gatewaySocketSec = status.socketSec;
     }
 
     if (allMeta) {
@@ -166,8 +193,8 @@ export class PhilioProvider implements IoTProvider {
     const rawDevices = Array.isArray(devRes.device) ? devRes.device : [];
     const now = Date.now();
 
-    const snapshots = rawDevices.map((rawDevice) =>
-      decodeDeviceSnapshot({
+    const snapshots = rawDevices.map((rawDevice) => {
+      const snap = decodeDeviceSnapshot({
         gatewayMac: this.gatewayMac,
         interfaceUid: this.interfaceUid,
         homeId: this.homeId,
@@ -175,14 +202,33 @@ export class PhilioProvider implements IoTProvider {
         metadata: this.cachedMetadata,
         importNames: this.config.importGatewayNames,
         nowMs: now
-      })
-    );
+      });
+      const cmState = this.corruptedMeterState.get(rawDevice.uid);
+      if (cmState && cmState.lastWatt !== null) {
+        const ch = snap.channels.find((c) => c.channelId === cmState.channelId);
+        if (ch && ch.capability === 'switch') {
+          ch.numericValue = cmState.lastWatt;
+          ch.unit = 'W';
+        }
+      }
+      return snap;
+    });
 
     for (const snap of snapshots) {
       this.eventSink?.ingestSnapshot(snap);
     }
 
+    // One-time startup calibration for devices whose Gateway meter struct is corrupted (e.g. PAN03)
+    for (const rawDevice of rawDevices) {
+      if (this.corruptedMeterState.has(rawDevice.uid)) continue;
+      const rawCh = (rawDevice.channel ?? []).find((c) => isCorruptedPhilioMeter(c.meter));
+      if (rawCh) {
+        await this.calibrateCorruptedMeterDevice(rawDevice, String(rawCh.chid ?? 0));
+      }
+    }
+
     this.lastSyncAt = now;
+    this.lastCheckAt = now;
     this.lastError = null;
     this.logger.info('Philio gateway device sync completed', {
       homeId: this.homeId,
@@ -200,6 +246,12 @@ export class PhilioProvider implements IoTProvider {
     const devRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
     const rawDev = devRes.device?.[0];
     if (!rawDev) return null;
+
+    if (this.corruptedMeterState.has(uid)) {
+      const state = this.corruptedMeterState.get(uid)!;
+      const calibrated = await this.calibrateCorruptedMeterDevice(rawDev, state.channelId);
+      if (calibrated) return calibrated;
+    }
 
     const snap = decodeDeviceSnapshot({
       gatewayMac: this.gatewayMac,
@@ -376,6 +428,11 @@ export class PhilioProvider implements IoTProvider {
   getHealth(): ProviderHealthStatus {
     const tcp = this.tcpReceiver.getStats();
     const healthy = tcp.listening && this.lastError === null;
+    const gatewaySocketTarget =
+      this.gatewaySocketAddr && this.gatewaySocketPort
+        ? `${this.gatewaySocketAddr}:${this.gatewaySocketPort}`
+        : this.gatewaySocketAddr;
+
     return {
       provider: this.id,
       homeId: this.homeId,
@@ -394,6 +451,32 @@ export class PhilioProvider implements IoTProvider {
         commandQueue: {
           pending: this.queue.pendingCount,
           inFlight: this.queue.inFlight
+        },
+        channelA: {
+          listening: tcp.listening,
+          listenHost: tcp.host,
+          listenPort: tcp.port,
+          connectedClients: tcp.connectedClients,
+          packetsReceived: tcp.packetsReceived,
+          eventsDecoded: tcp.eventsDecoded,
+          parseErrors: tcp.parseErrors,
+          lastPacketAt: tcp.lastPacketAt,
+          lastRemoteIp: tcp.lastRemoteIp,
+          gatewaySocketTarget,
+          gatewaySocketSec: this.gatewaySocketSec
+        },
+        channelB: {
+          status: this.lastError === null ? 'ok' : 'error',
+          gatewayHost: this.config.gatewayHost,
+          gatewayPort: this.config.gatewayPort,
+          lastSyncAt: this.lastSyncAt,
+          lastCheckAt: this.lastCheckAt,
+          syncIntervalMs: this.config.syncIntervalMs,
+          commandQueue: {
+            pending: this.queue.pendingCount,
+            inFlight: this.queue.inFlight
+          },
+          lastError: this.lastError ?? this.queue.getLastError()
         }
       }
     };
@@ -409,6 +492,87 @@ export class PhilioProvider implements IoTProvider {
       this.lastEventSeq = entry.sequence;
     }
 
+    const eventCodeNum = Number(entry.eventCode);
+    if (eventCodeNum === 4804 && isCorruptedPhilioMeter(entry.meter)) {
+      const state = this.corruptedMeterState.get(entry.uid);
+      if (state) {
+        let occurredAt = toEpochMs(entry.timeStamp, receivedAtMs);
+        if (
+          typeof entry.timeStamp_ms === 'number' &&
+          entry.timeStamp_ms >= 0 &&
+          entry.timeStamp_ms < 1000
+        ) {
+          occurredAt += entry.timeStamp_ms;
+        }
+
+        const isPreCalibration = occurredAt < state.lastCalibratedAt - 5_000;
+        const isSuppressedEcho = receivedAtMs < state.suppressEventsUntilMs;
+
+        if (!isPreCalibration && !isSuppressedEcho) {
+          const rawVal =
+            typeof entry.meter?.kwh === 'number' &&
+            Number.isFinite(entry.meter.kwh) &&
+            entry.meter.kwh >= 0
+              ? Number((entry.meter.kwh * 0.01).toFixed(4))
+              : null;
+
+          if (rawVal !== null) {
+            // Branch A: value < baseline kWh -> guaranteed instantaneous Watt (0 RF calls)
+            if (rawVal < state.lastTrueKwh - 0.005) {
+              const watt = Number(rawVal.toFixed(2));
+              state.lastWatt = watt;
+              const base = decodeEventLogEntry({
+                gatewayMac: effectiveMac,
+                homeId: this.homeId,
+                entry,
+                receivedAtMs
+              });
+              this.eventSink?.ingestEvent({
+                ...base,
+                meter: { watt },
+                numericValue: watt,
+                unit: 'W',
+                stateText: `${watt} W`,
+                summary: `Meter report (PAN03): ${watt} W`
+              });
+              return;
+            }
+
+            // Branch B: value matches baseline kWh -> steady kWh (0 RF calls)
+            if (Math.abs(rawVal - state.lastTrueKwh) <= 0.005) {
+              const base = decodeEventLogEntry({
+                gatewayMac: effectiveMac,
+                homeId: this.homeId,
+                entry,
+                receivedAtMs
+              });
+              this.eventSink?.ingestEvent({
+                ...base,
+                meter: {
+                  ...(state.lastWatt !== null ? { watt: state.lastWatt } : {}),
+                  kwh: rawVal
+                },
+                numericValue: state.lastWatt ?? rawVal,
+                unit: state.lastWatt !== null ? 'W' : 'kWh',
+                stateText: `${rawVal} kWh`,
+                summary: `Meter report (PAN03): ${rawVal} kWh`
+              });
+              return;
+            }
+
+            // Branch C: value > baseline kWh -> could be real kWh increment OR >23W load; verify once
+            if (
+              !state.verifyInFlight &&
+              receivedAtMs - state.lastVerifyAt >= this.corruptedMeterVerifyCooldownMs
+            ) {
+              void this.verifyCorruptedMeterHighValue(effectiveMac, entry, rawVal, receivedAtMs);
+              return;
+            }
+          }
+        }
+      }
+    }
+
     const normalized = decodeEventLogEntry({
       gatewayMac: effectiveMac,
       homeId: this.homeId,
@@ -419,6 +583,202 @@ export class PhilioProvider implements IoTProvider {
     this.eventSink?.ingestEvent(normalized);
   }
 
+  private async calibrateCorruptedMeterDevice(
+    rawDevice: RawPhilioDevice,
+    channelId: string
+  ): Promise<NormalizedDeviceSnapshot | null> {
+    const uid = rawDevice.uid;
+    const prev = this.corruptedMeterState.get(uid);
+    const placeholder: CorruptedMeterState = prev ?? {
+      channelId,
+      lastTrueKwh: 0,
+      lastWatt: null,
+      lastCalibratedAt: Date.now(),
+      lastVerifyAt: 0,
+      verifyInFlight: true,
+      suppressEventsUntilMs: Date.now() + 10_000
+    };
+    placeholder.verifyInFlight = true;
+    placeholder.suppressEventsUntilMs = Date.now() + 10_000;
+    this.corruptedMeterState.set(uid, placeholder);
+
+    try {
+      let trueKwh: number | null = prev?.lastTrueKwh ?? null;
+      let trueWatt: number | null = prev?.lastWatt ?? null;
+
+      await this.queue.enqueue(`calibrate-meter:${uid}`, async () => {
+        await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 0 });
+        if (this.corruptedMeterPollDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
+        }
+        const kwhRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
+        const kwhCh = kwhRes.device?.[0]?.channel?.find(
+          (c) => String(c.chid ?? 0) === channelId
+        );
+        const rawKwh = kwhCh?.meter?.kwh;
+        if (typeof rawKwh === 'number' && Number.isFinite(rawKwh) && rawKwh >= 0) {
+          trueKwh = Number((rawKwh * 0.01).toFixed(4));
+        }
+
+        await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 2 });
+        if (this.corruptedMeterPollDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
+        }
+        const wattRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
+        const wattCh = wattRes.device?.[0]?.channel?.find(
+          (c) => String(c.chid ?? 0) === channelId
+        );
+        const rawWatt = wattCh?.meter?.kwh;
+        if (typeof rawWatt === 'number' && Number.isFinite(rawWatt) && rawWatt >= 0) {
+          trueWatt = Number((rawWatt * 0.01).toFixed(2));
+        }
+      });
+
+      const now = Date.now();
+      if (trueKwh === null) {
+        if (!prev) this.corruptedMeterState.delete(uid);
+        return null;
+      }
+
+      this.corruptedMeterState.set(uid, {
+        channelId,
+        lastTrueKwh: prev ? Math.max(prev.lastTrueKwh, trueKwh) : trueKwh,
+        lastWatt: trueWatt,
+        lastCalibratedAt: prev ? prev.lastCalibratedAt : now,
+        lastVerifyAt: now,
+        verifyInFlight: false,
+        suppressEventsUntilMs: now + Math.min(5_000, this.corruptedMeterVerifyCooldownMs)
+      });
+
+      const snap = decodeDeviceSnapshot({
+        gatewayMac: this.gatewayMac,
+        interfaceUid: this.interfaceUid,
+        homeId: this.homeId,
+        rawDevice,
+        metadata: this.cachedMetadata,
+        importNames: this.config.importGatewayNames,
+        nowMs: now
+      });
+
+      const targetCh = snap.channels.find((c) => c.channelId === channelId);
+      if (targetCh) {
+        targetCh.meter = {
+          ...(trueWatt !== null ? { watt: trueWatt } : {}),
+          kwh: trueKwh
+        };
+        if (trueWatt !== null) {
+          targetCh.numericValue = trueWatt;
+          targetCh.unit = 'W';
+        }
+        targetCh.lastReportAt = now;
+      }
+
+      this.eventSink?.ingestSnapshot(snap);
+      this.logger.info('Calibrated corrupted Philio meter baseline', {
+        uid,
+        channelId,
+        trueKwh,
+        trueWatt
+      });
+      return snap;
+    } catch (err) {
+      if (!prev) {
+        this.corruptedMeterState.delete(uid);
+      } else {
+        prev.verifyInFlight = false;
+      }
+      this.logger.warn('Failed to calibrate corrupted Philio meter device', {
+        uid,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return null;
+    }
+  }
+
+  private async verifyCorruptedMeterHighValue(
+    effectiveMac: string,
+    entry: RawPhilioEventLogEntry,
+    rawVal: number,
+    receivedAtMs: number
+  ): Promise<void> {
+    const state = this.corruptedMeterState.get(entry.uid);
+    if (!state) return;
+
+    state.verifyInFlight = true;
+    state.lastVerifyAt = Date.now();
+    state.suppressEventsUntilMs = Date.now() + 8_000;
+
+    try {
+      let verifiedKwh: number | null = null;
+      await this.queue.enqueue(`verify-meter:${entry.uid}`, async () => {
+        await this.cgi.sdkCommand({ cmd: 'getmeter', uid: entry.uid, val: 0 });
+        if (this.corruptedMeterPollDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
+        }
+        const devRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid: entry.uid });
+        const ch = devRes.device?.[0]?.channel?.find(
+          (c) => String(c.chid ?? 0) === state.channelId
+        );
+        const rawKwh = ch?.meter?.kwh;
+        if (typeof rawKwh === 'number' && Number.isFinite(rawKwh) && rawKwh >= 0) {
+          verifiedKwh = Number((rawKwh * 0.01).toFixed(4));
+        }
+      });
+
+      const doneAt = Date.now();
+      state.suppressEventsUntilMs =
+        doneAt + Math.min(5_000, this.corruptedMeterVerifyCooldownMs);
+
+      const base = decodeEventLogEntry({
+        gatewayMac: effectiveMac,
+        homeId: this.homeId,
+        entry,
+        receivedAtMs
+      });
+
+      if (verifiedKwh !== null && Math.abs(rawVal - verifiedKwh) <= 0.02) {
+        state.lastTrueKwh = Math.max(state.lastTrueKwh, verifiedKwh);
+        this.eventSink?.ingestEvent({
+          ...base,
+          meter: {
+            ...(state.lastWatt !== null ? { watt: state.lastWatt } : {}),
+            kwh: verifiedKwh
+          },
+          numericValue: state.lastWatt ?? verifiedKwh,
+          unit: state.lastWatt !== null ? 'W' : 'kWh',
+          stateText: `${verifiedKwh} kWh`,
+          summary: `Meter report (PAN03 verified kWh): ${verifiedKwh} kWh`
+        });
+      } else {
+        const watt = Number(rawVal.toFixed(2));
+        state.lastWatt = watt;
+        const kwhIncreased = verifiedKwh !== null && verifiedKwh > state.lastTrueKwh + 0.005;
+        if (kwhIncreased && verifiedKwh !== null) {
+          state.lastTrueKwh = verifiedKwh;
+        }
+        this.eventSink?.ingestEvent({
+          ...base,
+          meter: {
+            watt,
+            ...(kwhIncreased && verifiedKwh !== null ? { kwh: verifiedKwh } : {})
+          },
+          numericValue: watt,
+          unit: 'W',
+          stateText: `${watt} W`,
+          summary: `Meter report (PAN03 verified Watt): ${watt} W`
+        });
+      }
+    } catch (err) {
+      this.logger.warn('Failed to verify high PAN03 meter report', {
+        uid: entry.uid,
+        rawVal,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      state.verifyInFlight = false;
+    }
+  }
+
   private async periodicCheck(): Promise<void> {
     try {
       await this.catchUpEvents();
@@ -427,8 +787,13 @@ export class PhilioProvider implements IoTProvider {
       this.gatewayMemusage = status.memusage;
       if (status.swVersion) this.gatewayFw = status.swVersion;
       if (status.gatewayName) this.gatewayName = status.gatewayName;
+      if (status.socketAddr !== null) this.gatewaySocketAddr = status.socketAddr;
+      if (status.socketPort !== null) this.gatewaySocketPort = status.socketPort;
+      if (status.socketSec !== null) this.gatewaySocketSec = status.socketSec;
+      this.lastCheckAt = Date.now();
       this.lastError = null;
     } catch (err) {
+      this.lastCheckAt = Date.now();
       this.lastError = err instanceof Error ? err.message : String(err);
       this.logger.warn('Philio periodic health/catch-up check failed', { error: this.lastError });
     }

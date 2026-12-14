@@ -78,7 +78,10 @@ function formatRelative(ts) {
 
 function formatTime(ts) {
   if (!ts) return '-';
-  return new Date(ts).toLocaleString('zh-TW', { hour12: false });
+  return new Date(ts).toLocaleString('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    hour12: false
+  });
 }
 
 async function apiJson(url, options = {}) {
@@ -596,16 +599,71 @@ async function loadGatewayTab() {
         .map((p) => {
           const tcp = p.details?.tcp || {};
           const q = p.details?.commandQueue || {};
+          const chA = p.details?.channelA || {};
+          const chB = p.details?.channelB || {};
           const badgeCls = p.status === 'healthy' ? 'ok' : p.status === 'degraded' ? 'warn' : 'danger';
-          return `<div class="health-item">
+
+          const chAConnected = Number(chA.connectedClients ?? tcp.connectedClients ?? 0);
+          const chAListening = Boolean(chA.listening ?? tcp.listening);
+          const chABadgeCls = !chAListening ? 'danger' : chAConnected > 0 ? 'ok' : 'warn';
+          const chABadgeText = !chAListening
+            ? '離線'
+            : chAConnected > 0
+              ? `已連線 (${chAConnected})`
+              : '監聽中・等待推送';
+          const secLabel =
+            chA.gatewaySocketSec === '0'
+              ? '明文 TCP'
+              : chA.gatewaySocketSec
+                ? `加密 (${chA.gatewaySocketSec})`
+                : '-';
+          const targetStr = chA.gatewaySocketTarget
+            ? `${escapeHtml(chA.gatewaySocketTarget)} (${escapeHtml(secLabel)})`
+            : '未讀取';
+
+          const chBOk = chB.status ? chB.status === 'ok' : !p.lastError;
+          const chBBadgeCls = chBOk ? 'ok' : 'danger';
+          const chBBadgeText = chBOk ? '連線正常' : '連線異常';
+          const syncIntervalMin =
+            typeof chB.syncIntervalMs === 'number' && chB.syncIntervalMs > 0
+              ? `每 ${Math.round(chB.syncIntervalMs / 60_000)} 分鐘`
+              : '已停用';
+
+          return `<div class="health-item health-item-wide">
             <div class="device-head">
-              <strong>Provider: ${escapeHtml(p.provider)} (${escapeHtml(p.homeId)})</strong>
+              <div>
+                <strong>Provider: ${escapeHtml(p.provider)} (${escapeHtml(p.homeId)})</strong>
+                <div class="device-meta">${escapeHtml(p.details?.gatewayName || 'Gateway')} · ${escapeHtml(p.details?.gatewayModel || '-')} (${escapeHtml(p.details?.gatewayFw || '-')}) · Uptime: ${escapeHtml(p.details?.gatewayUptime || '-')} · Mem: ${escapeHtml(p.details?.gatewayMemusage || '-')}</div>
+              </div>
               <span class="badge ${badgeCls}">${escapeHtml(p.status)}</span>
             </div>
-            <div>Gateway: ${escapeHtml(p.details?.gatewayHost || '-')} · ${escapeHtml(p.details?.gatewayModel || '')} (${escapeHtml(p.details?.gatewayFw || '-')})</div>
-            <div>TCP 9613: ${tcp.listening ? '監聽中' : '離線'} · 已收封包 ${tcp.packetsReceived ?? 0} · 最後封包 ${formatRelative(tcp.lastPacketAt)}</div>
-            <div>Uptime: ${escapeHtml(p.details?.gatewayUptime || '-')} · Mem: ${escapeHtml(p.details?.gatewayMemusage || '-')} · Queue: ${q.pending ?? 0}</div>
-            <div>上次同步: ${formatTime(p.lastSyncAt)}</div>
+
+            <div class="channel-grid">
+              <div class="channel-box">
+                <div class="channel-head">
+                  <strong>Channel A · TCP 即時推播</strong>
+                  <span class="badge ${chABadgeCls}">${escapeHtml(chABadgeText)}</span>
+                </div>
+                <div class="channel-meta">方向：Gateway 主動推送 → 本服務被動接收</div>
+                <div class="channel-meta">本機監聽：<code>${escapeHtml(chA.listenHost || tcp.host || '0.0.0.0')}:${escapeHtml(String(chA.listenPort ?? tcp.port ?? 9613))}</code></div>
+                <div class="channel-meta">Gateway 推播目標：<code>${targetStr}</code></div>
+                <div class="channel-meta">已收封包：<strong>${chA.packetsReceived ?? tcp.packetsReceived ?? 0}</strong>（解碼 ${chA.eventsDecoded ?? tcp.eventsDecoded ?? 0} 筆事件）</div>
+                <div class="channel-meta">最後封包：${formatTime(chA.lastPacketAt ?? tcp.lastPacketAt)}（${formatRelative(chA.lastPacketAt ?? tcp.lastPacketAt)}）${(chA.lastRemoteIp ?? tcp.lastRemoteIp) ? ` · 來源 ${escapeHtml(chA.lastRemoteIp ?? tcp.lastRemoteIp)}` : ''}</div>
+              </div>
+
+              <div class="channel-box">
+                <div class="channel-head">
+                  <strong>Channel B · HTTP CGI 主動通道</strong>
+                  <span class="badge ${chBBadgeCls}">${escapeHtml(chBBadgeText)}</span>
+                </div>
+                <div class="channel-meta">方向：本服務主動同步／控制 → Gateway</div>
+                <div class="channel-meta">Gateway 位址：<code>${escapeHtml(chB.gatewayHost || p.details?.gatewayHost || '-')}:${escapeHtml(String(chB.gatewayPort ?? 80))}</code></div>
+                <div class="channel-meta">上次完整同步：${formatTime(chB.lastSyncAt ?? p.lastSyncAt)}</div>
+                <div class="channel-meta">上次補抓／健檢：${formatTime(chB.lastCheckAt)}（排程：${escapeHtml(syncIntervalMin)}）</div>
+                <div class="channel-meta">RF 指令佇列：${(chB.commandQueue?.inFlight ?? q.inFlight) ? '執行中' : '閒置'} · 等待中 <strong>${chB.commandQueue?.pending ?? q.pending ?? 0}</strong> 筆</div>
+              </div>
+            </div>
+
             ${p.lastError ? `<div class="form-error">${escapeHtml(p.lastError)}</div>` : ''}
           </div>`;
         })

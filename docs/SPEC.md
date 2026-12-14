@@ -298,7 +298,7 @@ export interface IoTProvider {
 - **認證方式**：依 `.env` 注入的 `PHILIO_GATEWAY_USER` / `PHILIO_GATEWAY_PASS` 組裝 HTTP Basic Auth Header（Gateway V1.72 以上必備）。
 - **介面端點**：
   - `POST /sdk.cgi`（表單欄位 `json=...`）：執行裝置控制、查詢、喚醒佇列管理與參數設定。
-  - `GET /network.cgi?...`：執行情境（`doscene`）、裝置群組與房間中繼資料讀取（`jsongetall`）、漏接事件補抓（`jsongetevent=seq`）、系統狀態查詢（`uptime`、`memusage`、`getswversion`、`getgatewayname`、`getgatewaystartday`、`getsockethbtime`、`getSaveDataWorking`）。註：`checkuimage`/`updateuimage` 已於 v0.37 廢棄。
+  - `GET /network.cgi?...`：執行情境（`doscene`）、裝置群組與房間中繼資料讀取（`jsongetall`）、漏接事件補抓（`jsongetevent=seq`）、系統狀態與推播目標查詢（`uptime`、`memusage`、`getswversion`、`getgatewayname`、`getgatewaystartday`、`getsocketaddr`、`getsocketport`、`getsocketsec`、`getsockethbtime`、`getSaveDataWorking`）。註：`checkuimage`/`updateuimage` 已於 v0.37 廢棄；所有 `setsocket*` 寫入指令仍維持禁止。
 - **啟動同步流程（Startup Sync）**：
   1. 呼叫 `{"control":{"cmd":"getinterface","uid":0}}` 取得 Gateway 介面、`panid`/`home_id`、`uid`（預設 `256`）與 `hw` 資訊（`mac`、`model` 如 `PSC03`、`revision`、`version`）。
   2. 呼叫 `{"control":{"cmd":"getdevice","uid":interfaceUid}}` 一次拉回所有已納管裝置、通道、目前數值與電量（含 v0.39 新增欄位：`home_id`、`rssi`、`serial`、`lasttampertime_utc`、`lastbeattime_utc`、`response_time`、`type`），確保服務剛啟動即擁有完整裝置清單。
@@ -344,7 +344,7 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
    - `current`（unit `7`）：`raw * 1`（mA，合理範圍 `0–100,000 mA`）
    - `pf`（unit `8`）：`raw * 0.01`（%，合理範圍 `0–100%`，過濾 Gateway 未初始化溢位值如 `44494`）
    - `kwh`（unit `9`）：`raw * 0.01`（kWh，`>= 0`）
-   - **損毀封包與非電表事件防呆**：若偵測到 Gateway 韌體異常結構（`pf > 10000` 且 `voltage == 0`、`current == 0`、`watt <= 1`，如 PAN03 混寫即時功率與累計度數之情況），整組 `meter` 視為損毀並略過計量；同時非電表狀態事件（`5001`/`5002`/`5102`/`9999`）不重覆解析附帶的快取 `meter` 物件。
+   - **損毀封包與 PAN03 事件驅動分流**：若偵測到 Gateway 韌體異常結構（`pf > 10000` 且 `voltage == 0`、`current == 0`、`watt <= 1`，如 `PSC03` 對 `PAN03` 混寫即時功率與累計度數之情況），`decoder` 預設略過不直接計量；並由 `PhilioProvider` 在啟動時透過單次 `getmeter(val=0)` / `getmeter(val=2)` 校準基準，之後僅於主動回報值大於基準 `kWh` 時補查一次 `getmeter(val=0)` 進行無上限精準分流（詳見 [PHILIO_PAN03_METER_ISSUE_REPORT.md](./PHILIO_PAN03_METER_ISSUE_REPORT.md)）。非電表狀態事件（`5001`/`5002`/`5102`/`9999`）不重覆解析附帶的快取 `meter` 物件。
 4. **空氣品質與環境感測單位（SDK v0.39 第 8.4 / 8.6 節）**：
    - `dataUnit === 10`：`ppm`（`funcType = 19` CO2 Sensor，`eventCode = 4805`）
    - `dataUnit === 11`：`ppbv`（`funcType = 37` Air Sensor / TVOC，`eventCode = 4806`）
@@ -515,7 +515,7 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
    - 提供 Audit Log 分頁，清楚檢視是哪一個 MCP Client 或 Dashboard 執行了開關操作。
 4. **裝置管理與閘道狀態（Devices & Gateway Health）**
    - 編輯裝置的 `alias`（中文別名）、`room`（房間）與備註標籤。
-   - 顯示 Philio Gateway 連線健康狀態（TCP 9613 連線與最後封包時間、Gateway `uptime`、記憶體使用率、韌體版本、Command Queue 待處理數），並提供手動觸發 `Sync Devices` 按鈕。
+   - 清楚分區呈現 **Channel A（TCP `9613` 被動接收 Gateway 主動推播，含 Gateway `getsocketaddr:getsocketport` 目標檢查、已連線數與最後封包時間）** 與 **Channel B（HTTP CGI 主動同步／補抓／RF 指令佇列狀態）**，加上 Gateway `uptime`、記憶體使用率、韌體版本，並提供手動觸發 `Sync Devices` 按鈕。
 
 ### 8.3 Dashboard REST & SSE API 契約
 

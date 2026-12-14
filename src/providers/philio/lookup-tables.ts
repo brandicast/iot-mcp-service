@@ -295,6 +295,9 @@ export const SAFE_NETWORK_COMMANDS = new Set<string>([
   'getswversion',
   'getgatewayname',
   'getgatewaystartday',
+  'getsocketaddr',
+  'getsocketport',
+  'getsocketsec',
   'getsockethbtime',
   'getSaveDataWorking',
   'getplatform'
