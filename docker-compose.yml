@@ -1,9 +1,12 @@
+version: "3.7"
+
 services:
   iot_mcp_service:
-    build: .
+    build:
+      context: .
+      network: host
     container_name: iot_mcp_service
     restart: unless-stopped
-    mem_limit: 256m
     env_file:
       - .env
     ports:
@@ -13,6 +16,10 @@ services:
       # Mount entire directories so SQLite WAL sidecar files (-wal/-shm) and rotated logs persist safely
       - ./data:/app/data
       - ./logs:/app/logs
+    deploy:
+      resources:
+        limits:
+          memory: 256M
     logging:
       driver: "json-file"
       options:

@@ -149,14 +149,15 @@ curl -u "<USER>:<PASS>" "http://<GATEWAY_IP>/network.cgi?getsocketsec"
 
 ---
 
-## Docker 部署
+## Docker 部署（相容 `docker-compose` v1）
 
 ```bash
-docker compose up -d --build
+docker-compose up -d --build
 ```
 
+- `docker-compose.yml` 採用標準 Compose `version: "3.7"` 語法（相容舊版 `docker-compose` v1），並為建置階段設定 `build.network: host`，避免 VM 巢狀虛擬化／PPPoE MTU 限制造成 `npm ci` 下載時出現 TLS `bad record mac` 錯誤。
 - 持久化目錄以完整目錄掛載：`./data` → `/app/data`（確保 SQLite WAL 伴生檔 `iot.db-wal`、`iot.db-shm` 正常運作）與 `./logs` → `/app/logs`（大小上限輪替日誌 `app.log`–`app.log.5`，單檔 `10 MB` 最多保留 `5` 份）。
-- `docker-compose.yml` 已設定 `mem_limit: 256m` 並限制容器 `json-file` stdout 日誌大小，適合低資源主機長期運行。
+- 容器記憶體上限設為 `256M`（`deploy.resources.limits.memory: 256M`），並限制容器 `json-file` stdout 日誌大小，適合低資源主機長期運行。
 
 ---
 

@@ -86,12 +86,15 @@
 #### 參考 `docker-compose.yml` 掛載配置
 
 ```yaml
+version: "3.7"
+
 services:
   iot_mcp_service:
-    build: .
+    build:
+      context: .
+      network: host
     container_name: iot_mcp_service
     restart: unless-stopped
-    mem_limit: 256m
     env_file:
       - .env
     ports:
@@ -100,6 +103,10 @@ services:
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
+    deploy:
+      resources:
+        limits:
+          memory: 256M
     logging:
       driver: "json-file"
       options:
