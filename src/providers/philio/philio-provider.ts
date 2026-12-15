@@ -114,7 +114,7 @@ export class PhilioProvider implements IoTProvider {
       onEvent: (mac, entry, receivedAtMs) => this.handleTcpEvent(mac, entry, receivedAtMs)
     });
     this.postSwitchRefreshDelayMs = deps.postSwitchRefreshDelayMs ?? 500;
-    this.corruptedMeterPollDelayMs = deps.corruptedMeterPollDelayMs ?? 1500;
+    this.corruptedMeterPollDelayMs = deps.corruptedMeterPollDelayMs ?? 250;
     this.corruptedMeterVerifyCooldownMs = deps.corruptedMeterVerifyCooldownMs ?? 15_000;
   }
 
@@ -607,31 +607,10 @@ export class PhilioProvider implements IoTProvider {
       let trueWatt: number | null = prev?.lastWatt ?? null;
 
       await this.queue.enqueue(`calibrate-meter:${uid}`, async () => {
-        await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 0 });
-        if (this.corruptedMeterPollDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
-        }
-        const kwhRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
-        const kwhCh = kwhRes.device?.[0]?.channel?.find(
-          (c) => String(c.chid ?? 0) === channelId
-        );
-        const rawKwh = kwhCh?.meter?.kwh;
-        if (typeof rawKwh === 'number' && Number.isFinite(rawKwh) && rawKwh >= 0) {
-          trueKwh = Number((rawKwh * 0.01).toFixed(4));
-        }
-
-        await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 2 });
-        if (this.corruptedMeterPollDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
-        }
-        const wattRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
-        const wattCh = wattRes.device?.[0]?.channel?.find(
-          (c) => String(c.chid ?? 0) === channelId
-        );
-        const rawWatt = wattCh?.meter?.kwh;
-        if (typeof rawWatt === 'number' && Number.isFinite(rawWatt) && rawWatt >= 0) {
-          trueWatt = Number((rawWatt * 0.01).toFixed(2));
-        }
+        const kwhVal = await this.readCorruptedMeterValue(uid, channelId, 0);
+        if (kwhVal !== null) trueKwh = kwhVal;
+        const wattVal = await this.readCorruptedMeterValue(uid, channelId, 2);
+        if (wattVal !== null) trueWatt = wattVal;
       });
 
       const now = Date.now();
@@ -695,6 +674,24 @@ export class PhilioProvider implements IoTProvider {
     }
   }
 
+  private async readCorruptedMeterValue(
+    uid: number,
+    channelId: string,
+    scaleVal: 0 | 2
+  ): Promise<number | null> {
+    await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: scaleVal });
+    if (this.corruptedMeterPollDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
+    }
+    const devRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
+    const ch = devRes.device?.[0]?.channel?.find((c) => String(c.chid ?? 0) === channelId);
+    const raw = ch?.meter?.kwh;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) {
+      return Number((raw * 0.01).toFixed(scaleVal === 0 ? 4 : 2));
+    }
+    return null;
+  }
+
   private async verifyCorruptedMeterHighValue(
     effectiveMac: string,
     entry: RawPhilioEventLogEntry,
@@ -710,18 +707,17 @@ export class PhilioProvider implements IoTProvider {
 
     try {
       let verifiedKwh: number | null = null;
+      let confirmedJump = true;
+
       await this.queue.enqueue(`verify-meter:${entry.uid}`, async () => {
-        await this.cgi.sdkCommand({ cmd: 'getmeter', uid: entry.uid, val: 0 });
-        if (this.corruptedMeterPollDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, this.corruptedMeterPollDelayMs));
-        }
-        const devRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid: entry.uid });
-        const ch = devRes.device?.[0]?.channel?.find(
-          (c) => String(c.chid ?? 0) === state.channelId
-        );
-        const rawKwh = ch?.meter?.kwh;
-        if (typeof rawKwh === 'number' && Number.isFinite(rawKwh) && rawKwh >= 0) {
-          verifiedKwh = Number((rawKwh * 0.01).toFixed(4));
+        verifiedKwh = await this.readCorruptedMeterValue(entry.uid, state.channelId, 0);
+        if (
+          verifiedKwh !== null &&
+          Math.abs(rawVal - verifiedKwh) <= 0.02 &&
+          verifiedKwh - state.lastTrueKwh > 0.5
+        ) {
+          const confirmKwh = await this.readCorruptedMeterValue(entry.uid, state.channelId, 0);
+          confirmedJump = confirmKwh !== null && Math.abs(confirmKwh - verifiedKwh) <= 0.02;
         }
       });
 
@@ -736,7 +732,7 @@ export class PhilioProvider implements IoTProvider {
         receivedAtMs
       });
 
-      if (verifiedKwh !== null && Math.abs(rawVal - verifiedKwh) <= 0.02) {
+      if (verifiedKwh !== null && Math.abs(rawVal - verifiedKwh) <= 0.02 && confirmedJump) {
         state.lastTrueKwh = Math.max(state.lastTrueKwh, verifiedKwh);
         this.eventSink?.ingestEvent({
           ...base,
@@ -750,18 +746,12 @@ export class PhilioProvider implements IoTProvider {
           summary: `Meter report (PAN03 verified kWh): ${verifiedKwh} kWh`
         });
       } else {
+        // Never advance lastTrueKwh or write kwh when rawVal disagreed with verifiedKwh (race safety)
         const watt = Number(rawVal.toFixed(2));
         state.lastWatt = watt;
-        const kwhIncreased = verifiedKwh !== null && verifiedKwh > state.lastTrueKwh + 0.005;
-        if (kwhIncreased && verifiedKwh !== null) {
-          state.lastTrueKwh = verifiedKwh;
-        }
         this.eventSink?.ingestEvent({
           ...base,
-          meter: {
-            watt,
-            ...(kwhIncreased && verifiedKwh !== null ? { kwh: verifiedKwh } : {})
-          },
+          meter: { watt },
           numericValue: watt,
           unit: 'W',
           stateText: `${watt} W`,

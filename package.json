@@ -14,7 +14,8 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "probe:gateway": "tsx scripts/probe-gateway.ts",
-    "hash:password": "tsx scripts/hash-password.ts"
+    "hash:password": "tsx scripts/hash-password.ts",
+    "repair:pan03": "node dist/tools/repair-pan03-energy.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",

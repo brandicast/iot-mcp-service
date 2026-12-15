@@ -10,12 +10,14 @@ import { DeviceRepository } from '../src/storage/device-repo.js';
 import { EnergyRepository } from '../src/storage/energy-repo.js';
 import { EventRepository } from '../src/storage/event-repo.js';
 import { createSqliteDatabase } from '../src/storage/sqlite.js';
+import { extractMonotonicPan03KwhPoints } from '../src/tools/repair-pan03-energy.js';
 
 interface MockPan03Gateway {
   port: number;
   sdkCalls: Array<{ cmd: string; uid?: number; val?: number }>;
   setTrueKwh(rawKwh: number): void;
   setTrueWatt(rawWatt: number): void;
+  setNextGetDeviceOverride(rawKwh: number | null): void;
   setHistoricalEvents(events: Array<Record<string, unknown>>): void;
   close(): Promise<void>;
 }
@@ -25,6 +27,7 @@ async function startMockPan03Gateway(): Promise<MockPan03Gateway> {
   let trueKwhRaw = 2305; // 23.05 kWh
   let trueWattRaw = 30;  // 0.30 W
   let nextKwhField = 40; // gateway initially corrupted with 0.40 W
+  let getDeviceOverrideOnce: number | null = null;
   let historicalEvents: Array<Record<string, unknown>> = [];
 
   const server = http.createServer(async (req, res) => {
@@ -64,6 +67,8 @@ async function startMockPan03Gateway(): Promise<MockPan03Gateway> {
       }
 
       if (ctrl.cmd === 'getdevice') {
+        const reportedKwh = getDeviceOverrideOnce ?? nextKwhField;
+        getDeviceOverrideOnce = null;
         res.end(
           JSON.stringify({
             control: { cmd: 'getdevice', respcode: 100, respmsg: 'OK', uid: ctrl.uid },
@@ -82,7 +87,7 @@ async function startMockPan03Gateway(): Promise<MockPan03Gateway> {
                     sensorunit: 9,
                     meter: {
                       current: 0,
-                      kwh: nextKwhField,
+                      kwh: reportedKwh,
                       pf: 44494,
                       voltage: 0,
                       watt: 1
@@ -153,6 +158,9 @@ async function startMockPan03Gateway(): Promise<MockPan03Gateway> {
     },
     setTrueWatt(v: number) {
       trueWattRaw = v;
+    },
+    setNextGetDeviceOverride(v: number | null) {
+      getDeviceOverrideOnce = v;
     },
     setHistoricalEvents(events: Array<Record<string, unknown>>) {
       historicalEvents = events;
@@ -394,5 +402,163 @@ describe('Philio PAN03 event-driven disambiguation & Channel A/B health', () => 
     expect(summary[0]!.periodKwh).toBe(0.15);
     expect(summary[0]!.lifetimeKwh).toBe(23.2);
     expect(summary[0]!.resetCount).toBe(0);
+  });
+
+  it('does not corrupt baseline when getdevice races with a Watt jump during verification (22:31 regression)', async () => {
+    const gw = await startMockPan03Gateway();
+    cleanups.push(() => gw.close());
+
+    const logger = createLogger({ level: 'error', writeToStdout: false });
+    const db = createSqliteDatabase({
+      dbPath: ':memory:',
+      retentionDays: 30,
+      logger,
+      enableAutoRetentionTimer: false
+    });
+    cleanups.push(async () => db.close());
+
+    const deviceRepo = new DeviceRepository(db);
+    const eventRepo = new EventRepository(db);
+    const energyRepo = new EnergyRepository(db);
+    const energyTotalizer = new EnergyTotalizer(db, energyRepo);
+    const ingestion = new IngestionService({
+      deviceRepo,
+      eventRepo,
+      energyTotalizer,
+      logger
+    });
+
+    const now = Date.now();
+    deviceRepo.upsertHome({
+      homeId: 'home-main',
+      name: 'Main',
+      provider: 'philio',
+      timezone: 'Asia/Taipei',
+      createdAt: now
+    });
+
+    const config = loadPhilioConfig({
+      PHILIO_ENABLED: 'true',
+      PHILIO_HOME_ID: 'home-main',
+      PHILIO_GATEWAY_HOST: '127.0.0.1',
+      PHILIO_GATEWAY_PORT: String(gw.port),
+      PHILIO_GATEWAY_USER: 'admin',
+      PHILIO_GATEWAY_PASS: 'pass',
+      PHILIO_TCP_HOST: '127.0.0.1',
+      PHILIO_TCP_PORT: '0',
+      PHILIO_SYNC_INTERVAL_MS: '0'
+    });
+
+    const provider = new PhilioProvider({
+      config,
+      logger,
+      corruptedMeterPollDelayMs: 5,
+      corruptedMeterVerifyCooldownMs: 5
+    });
+    provider.setEventSink(ingestion);
+    cleanups.push(() => provider.dispose());
+
+    await provider.start();
+    await new Promise((r) => setTimeout(r, 20));
+
+    const tcpPort = Number((provider.getHealth().details.channelA as Record<string, unknown>).listenPort);
+    const tsSec = Math.floor(Date.now() / 1000) + 1;
+    const deviceId = 'philio:18CC23004AB4:264';
+
+    // Reproduce 22:31 race: PAN03 pushes 24.40 W (2440), and between getmeter(val=0) and getdevice(264),
+    // PAN03 jumps to 26.30 W (2630), overwriting the gateway cache!
+    gw.setTrueKwh(2305);
+    gw.setNextGetDeviceOverride(2630);
+
+    await sendTcpPacket(tcpPort, {
+      mac: '18:CC:23:00:4A:B4',
+      eventLog: [
+        {
+          uid: 264,
+          channelID: 0,
+          eventCode: 4804,
+          dataUnit: 9,
+          sequence: 1319,
+          timeStamp: tsSec,
+          meter: { current: 0, kwh: 2440, pf: 44494, voltage: 0, watt: 1 }
+        }
+      ]
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    let summary = energyRepo.getSummaryByRange({
+      fromMs: now - 60_000,
+      toMs: Date.now() + 60_000,
+      deviceId
+    });
+    // Must record 24.4 W and NEVER inflate kWh to 26.30!
+    expect(summary[0]!.latestWatt).toBe(24.4);
+    expect(summary[0]!.periodKwh).toBe(0);
+    expect(summary[0]!.lifetimeKwh).toBe(23.05);
+
+    // Subsequent real kWh increment (23.07) must still be captured accurately
+    await new Promise((r) => setTimeout(r, 20));
+    gw.setTrueKwh(2307);
+    await sendTcpPacket(tcpPort, {
+      mac: '18:CC:23:00:4A:B4',
+      eventLog: [
+        {
+          uid: 264,
+          channelID: 0,
+          eventCode: 4804,
+          dataUnit: 9,
+          sequence: 1331,
+          timeStamp: tsSec + 2,
+          meter: { current: 0, kwh: 2307, pf: 44494, voltage: 0, watt: 1 }
+        }
+      ]
+    });
+    await new Promise((r) => setTimeout(r, 60));
+
+    summary = energyRepo.getSummaryByRange({
+      fromMs: now - 60_000,
+      toMs: Date.now() + 60_000,
+      deviceId
+    });
+    expect(summary[0]!.periodKwh).toBe(0.02);
+    expect(summary[0]!.lifetimeKwh).toBe(23.07);
+  });
+
+  it('extracts clean Dec 1 to Dec 15 monotonic PAN03 kWh checkpoints while ignoring Watt spikes', () => {
+    const dec1Ms = Date.parse('2026-12-01T00:00:00+08:00');
+    const mk = (iso: string, seq: number, kwhRaw: number) => ({
+      uid: 264,
+      channelID: 0,
+      eventCode: 4804,
+      dataUnit: 9,
+      sequence: seq,
+      timeStamp: Math.floor(Date.parse(iso) / 1000),
+      meter: { current: 0, kwh: kwhRaw, pf: 44494, voltage: 0, watt: 1 }
+    });
+
+    const sampleEvents = [
+      mk('2026-11-30T21:12:09+08:00', 1120, 2280), // before Dec 1 -> ignored
+      mk('2026-12-01T03:12:09+08:00', 1128, 2286), // Dec 1 baseline
+      mk('2026-12-01T03:22:04+08:00', 1129, 40),   // standby 0.4W
+      mk('2026-12-06T15:24:49+08:00', 1184, 4390), // 43.9W spike
+      mk('2026-12-06T21:12:09+08:00', 1186, 2296), // +0.10
+      mk('2026-12-07T22:08:42+08:00', 1198, 5140), // 51.4W spike
+      mk('2026-12-08T03:12:09+08:00', 1207, 2300), // +0.04
+      mk('2026-12-08T21:12:09+08:00', 1215, 2305), // +0.05
+      mk('2026-12-14T22:31:10+08:00', 1321, 2630), // 26.3W race spike
+      mk('2026-12-15T03:12:07+08:00', 1331, 2307), // +0.02
+      mk('2026-12-15T09:12:06+08:00', 1336, 2307), // unchanged
+      mk('2026-12-15T09:22:01+08:00', 1337, 40)    // standby 0.4W
+    ];
+
+    const pts = extractMonotonicPan03KwhPoints(sampleEvents, {
+      uid: 264,
+      fromMs: dec1Ms,
+      maxValidKwh: 23.07
+    });
+
+    expect(pts.map((p) => p.kwh)).toEqual([22.86, 22.96, 23.0, 23.05, 23.07]);
+    const monthDelta = Number((pts.at(-1)!.kwh - pts[0]!.kwh).toFixed(4));
+    expect(monthDelta).toBe(0.21);
   });
 });
