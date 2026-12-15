@@ -84,6 +84,15 @@ function formatTime(ts) {
   });
 }
 
+function formatMonthDay(ts) {
+  if (!ts) return '-';
+  return new Intl.DateTimeFormat('zh-TW', {
+    timeZone: 'Asia/Taipei',
+    month: '2-digit',
+    day: '2-digit'
+  }).format(new Date(ts));
+}
+
 async function apiJson(url, options = {}) {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -438,9 +447,12 @@ async function loadEnergyTab() {
   state.pricePerKwh = Number(els.priceInput.value || today.pricePerKwh || 4.0);
 
   document.getElementById('kpiLiveWatt').textContent = `${today.totalLiveWatt} W`;
+  document.getElementById('kpiTodayLabel').textContent = `今日用電 (${formatMonthDay(today.fromMs)})`;
   document.getElementById('kpiTodayKwh').textContent = `${today.totalKwh} kWh`;
   document.getElementById('kpiTodayCost').textContent = `約 NT$ ${(today.totalKwh * state.pricePerKwh).toFixed(1)}`;
+  document.getElementById('kpiWeekLabel').textContent = `本週用電 (${formatMonthDay(week.fromMs)} – ${formatMonthDay(week.toMs)})`;
   document.getElementById('kpiWeekKwh').textContent = `${week.totalKwh} kWh`;
+  document.getElementById('kpiMonthLabel').textContent = `本月累計 (${formatMonthDay(month.fromMs)} – ${formatMonthDay(month.toMs)})`;
   document.getElementById('kpiMonthKwh').textContent = `${month.totalKwh} kWh`;
   document.getElementById('kpiMonthCost').textContent = `約 NT$ ${(month.totalKwh * state.pricePerKwh).toFixed(1)}`;
 
