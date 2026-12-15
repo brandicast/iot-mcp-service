@@ -5,7 +5,7 @@ FROM node:24-alpine AS builder
 WORKDIR /app
 
 COPY package.json package-lock.json* ./
-RUN npm ci
+RUN npm ci --no-audit --no-fund --maxsockets=5 --fetch-retries=5 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=20000
 
 COPY tsconfig.json ./
 COPY scripts ./scripts
@@ -17,7 +17,9 @@ ARG BUILD_FREEZE=1
 ARG BUILD_SEQ=
 ARG BUILD_VERSION=
 
-RUN BUILD_FREEZE="$BUILD_FREEZE" BUILD_SEQ="$BUILD_SEQ" BUILD_VERSION="$BUILD_VERSION" npm run build
+RUN BUILD_FREEZE="$BUILD_FREEZE" BUILD_SEQ="$BUILD_SEQ" BUILD_VERSION="$BUILD_VERSION" npm run build \
+  && npm prune --omit=dev \
+  && npm cache clean --force
 
 # =============================================================================
 # Stage 2: Minimal Alpine Runtime (< 200 MB target, 60-120 MB RAM)
@@ -27,9 +29,8 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 
-COPY package.json package-lock.json* ./
-RUN npm ci --omit=dev && npm cache clean --force
-
+COPY package.json ./
+COPY --from=builder /app/node_modules ./node_modules
 COPY --from=builder /app/dist ./dist
 
 RUN mkdir -p /app/data /app/logs && chown -R node:node /app/data /app/logs
