@@ -2,6 +2,7 @@ import type {
   CommandResult,
   DeviceCommand,
   DeviceIdentity,
+  NormalizedChannelSnapshot,
   NormalizedDeviceSnapshot,
   ProviderHealthStatus,
   SceneSummary
@@ -312,10 +313,13 @@ export class PhilioProvider implements IoTProvider {
 
       let updatedSnapshot: NormalizedDeviceSnapshot | null = null;
       if (command.device.powerSource !== 'battery') {
-        if (this.postSwitchRefreshDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, this.postSwitchRefreshDelayMs));
-        }
-        updatedSnapshot = await this.refreshDeviceState(command.device).catch(() => null);
+        const expectOn = command.state === 'on';
+        updatedSnapshot = await this.refreshAfterSwitchOrDimmer(
+          command.device,
+          uid,
+          chid,
+          (ch) => (expectOn ? (ch.basicValue ?? 0) > 0 : (ch.basicValue ?? 0) === 0)
+        );
       }
 
       return {
@@ -335,10 +339,12 @@ export class PhilioProvider implements IoTProvider {
 
       let updatedSnapshot: NormalizedDeviceSnapshot | null = null;
       if (command.device.powerSource !== 'battery') {
-        if (this.postSwitchRefreshDelayMs > 0) {
-          await new Promise((r) => setTimeout(r, this.postSwitchRefreshDelayMs));
-        }
-        updatedSnapshot = await this.refreshDeviceState(command.device).catch(() => null);
+        updatedSnapshot = await this.refreshAfterSwitchOrDimmer(
+          command.device,
+          uid,
+          chid,
+          (ch) => (ch.basicValue ?? -1) === val
+        );
       }
 
       return {
@@ -672,6 +678,35 @@ export class PhilioProvider implements IoTProvider {
       });
       return null;
     }
+  }
+
+  private async refreshAfterSwitchOrDimmer(
+    device: DeviceIdentity,
+    uid: number,
+    chid: number,
+    expectMatch: (ch: NormalizedChannelSnapshot) => boolean
+  ): Promise<NormalizedDeviceSnapshot | null> {
+    if (this.postSwitchRefreshDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, this.postSwitchRefreshDelayMs));
+    }
+    let snap = await this.refreshDeviceState(device).catch(() => null);
+    const ch =
+      snap?.channels.find((c) => c.channelId === String(chid)) ?? snap?.channels[0];
+
+    // If Gateway cache didn't update (e.g., PAN15 lacks unsolicited status push), poll getswitch actively
+    if (!ch || !expectMatch(ch)) {
+      await this.queue
+        .enqueue(`post-switch-poll:${uid}:${chid}`, () =>
+          this.cgi.sdkCommand({ cmd: 'getswitch', uid, chid })
+        )
+        .catch(() => null);
+      if (this.postSwitchRefreshDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(this.postSwitchRefreshDelayMs, 250)));
+      }
+      snap = (await this.refreshDeviceState(device).catch(() => null)) ?? snap;
+    }
+
+    return snap;
   }
 
   private async readCorruptedMeterValue(

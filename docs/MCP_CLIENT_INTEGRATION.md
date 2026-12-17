@@ -269,7 +269,7 @@ Server 會於 `tools/list` 回傳全部 10 個 Tools，實際權限檢查在 `to
 | `iot://homes` | 所有場域清單與 Provider 健康狀態 | `{ "homes": HomeRecord[], "health": { "status", "timestamp", "providers" } }` |
 | `iot://devices` | 所有裝置清單與最新通道狀態 | `{ "devices": DeviceRecord[] }` |
 | `iot://devices/{device_id}/state` | 單一裝置完整狀態快照（Resource Template，支援 `resources/list` 枚舉） | `{ "device": DeviceRecord }` |
-| `iot://summary/overview` | 居家即時總覽（按房間分類環境數值、開啟中開關、今日用電、警示） | `{ "homes", "deviceCount", "activeSwitches", "environmentByRoom", "energyToday", "alerts" }` |
+| `iot://summary/overview` | 居家即時總覽（按房間分類環境數值、所有開關 `switches`（含 `on`/`off` 狀態）與開啟中 `activeSwitches`、今日用電、警示） | `{ "homes", "deviceCount", "activeSwitches", "switches", "environmentByRoom", "energyToday", "alerts" }` |
 
 > [!WARNING]
 > **`iot://devices/{device_id}/state` 的 URL 編碼注意事項**：由於 `deviceId` 內含冒號（例如 `philio:001122334455:260`），Client 自行組裝 URI 時**必須將 `{device_id}` 做 URL Encode**（例如 Python 用 `urllib.parse.quote(device_id, safe="")`、JS 用 `encodeURIComponent(deviceId)`），送出 `iot://devices/philio%3A001122334455%3A260/state`。

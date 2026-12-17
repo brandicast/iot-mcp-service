@@ -347,6 +347,17 @@ export class QueryService {
     homes: HomeRecord[];
     deviceCount: number;
     activeSwitches: Array<{ deviceId: string; name: string; room: string | null; channelId: string }>;
+    switches: Array<{
+      deviceId: string;
+      name: string;
+      room: string | null;
+      channelId: string;
+      capability: 'switch' | 'dimmer';
+      state: 'on' | 'off';
+      stateText: string;
+      watt: number | null;
+      lastSeenAt: number | null;
+    }>;
     environmentByRoom: Record<string, Array<{ deviceId: string; name: string; capability: Capability; value: number | null; unit: string | null; stateText: string }>>;
     energyToday: { totalKwh: number; totalLiveWatt: number; estimatedCost: number };
     alerts: AlertItem[];
@@ -358,6 +369,17 @@ export class QueryService {
       name: string;
       room: string | null;
       channelId: string;
+    }> = [];
+    const switches: Array<{
+      deviceId: string;
+      name: string;
+      room: string | null;
+      channelId: string;
+      capability: 'switch' | 'dimmer';
+      state: 'on' | 'off';
+      stateText: string;
+      watt: number | null;
+      lastSeenAt: number | null;
     }> = [];
     const environmentByRoom: Record<
       string,
@@ -384,16 +406,29 @@ export class QueryService {
       const roomKey = d.room || 'Unassigned';
 
       for (const ch of d.channels) {
-        if (
-          (ch.capability === 'switch' || ch.capability === 'dimmer') &&
-          ((ch.basicValue !== null && ch.basicValue > 0) || ch.stateText.toLowerCase() === 'on')
-        ) {
-          activeSwitches.push({
+        if (ch.capability === 'switch' || ch.capability === 'dimmer') {
+          const isOn =
+            (ch.basicValue !== null && ch.basicValue > 0) ||
+            ch.stateText.toLowerCase() === 'on';
+          switches.push({
             deviceId: d.deviceId,
             name,
             room: d.room,
-            channelId: ch.channelId
+            channelId: ch.channelId,
+            capability: ch.capability,
+            state: isOn ? 'on' : 'off',
+            stateText: ch.stateText,
+            watt: ch.unit === 'W' ? ch.numericValue : null,
+            lastSeenAt: d.lastSeenAt
           });
+          if (isOn) {
+            activeSwitches.push({
+              deviceId: d.deviceId,
+              name,
+              room: d.room,
+              channelId: ch.channelId
+            });
+          }
         }
 
         if (envCapabilities.has(ch.capability)) {
@@ -418,6 +453,7 @@ export class QueryService {
       homes,
       deviceCount: devices.length,
       activeSwitches,
+      switches,
       environmentByRoom,
       energyToday: {
         totalKwh: energy.totalKwh,

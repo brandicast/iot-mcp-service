@@ -6,7 +6,14 @@ import { createApplication, type ApplicationInstance } from '../src/app.js';
 import { loadCoreConfig } from '../src/config/config.js';
 import { hashPassword } from '../src/http/auth.js';
 import { loadPhilioConfig } from '../src/providers/philio/config.js';
-import { createLogger } from '../src/shared/logger.js';
+import { PhilioProvider } from '../src/providers/philio/philio-provider.js';
+import { EnergyTotalizer } from '../src/services/energy-totalizer.js';
+import { IngestionService } from '../src/services/ingestion-service.js';
+import { createLogger, type Logger } from '../src/shared/logger.js';
+import { DeviceRepository } from '../src/storage/device-repo.js';
+import { EnergyRepository } from '../src/storage/energy-repo.js';
+import { EventRepository } from '../src/storage/event-repo.js';
+import { createSqliteDatabase } from '../src/storage/sqlite.js';
 
 interface MockGatewayHandle {
   port: number;
@@ -172,7 +179,19 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
       PHILIO_SYNC_INTERVAL_MS: '0'
     });
 
-    const logger = createLogger({ level: 'error', writeToStdout: false });
+    const baseLogger = createLogger({ level: 'error', writeToStdout: false });
+    const infoLogs: Array<{ msg: string; meta?: Record<string, unknown> }> = [];
+    const logger: Logger = {
+      debug: (m, meta) => baseLogger.debug(m, meta),
+      info: (m, meta) => {
+        infoLogs.push({ msg: m, meta });
+        baseLogger.info(m, meta);
+      },
+      warn: (m, meta) => baseLogger.warn(m, meta),
+      error: (m, meta) => baseLogger.error(m, meta),
+      flush: () => baseLogger.flush(),
+      close: () => baseLogger.close()
+    };
     const app: ApplicationInstance = createApplication({
       coreConfig,
       philioConfig,
@@ -471,5 +490,224 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     };
     expect(auditBody.auditLogs.some((a) => a.actorName === 'desktop_ctrl' && a.command === 'switch')).toBe(true);
     expect(auditBody.auditLogs.some((a) => a.actorName === 'ops_admin' && a.command === 'set_config')).toBe(true);
+
+    // Verify iot://summary/overview includes full switches array (even when off) alongside activeSwitches
+    const overviewRes = await mcpPost('tok-ro-111', roSession, {
+      jsonrpc: '2.0',
+      id: 8,
+      method: 'resources/read',
+      params: { uri: 'iot://summary/overview' }
+    });
+    expect(overviewRes.status).toBe(200);
+    const overviewContents = (
+      overviewRes.body?.result as { contents?: Array<{ text: string }> }
+    )?.contents;
+    const overviewJson = JSON.parse(overviewContents?.[0]?.text ?? '{}') as {
+      activeSwitches: unknown[];
+      switches: Array<{ name: string; state: string; capability: string }>;
+    };
+    expect(overviewJson.activeSwitches).toHaveLength(0);
+    expect(overviewJson.switches).toHaveLength(1);
+    expect(overviewJson.switches[0]).toMatchObject({
+      name: '電視插座',
+      capability: 'switch',
+      state: 'off'
+    });
+
+    // Verify structured MCP tools/call info logs
+    const mcpToolLogs = infoLogs.filter((l) => l.msg === 'MCP tool call');
+    expect(
+      mcpToolLogs.some(
+        (l) =>
+          l.meta?.actor === 'gemini_ro' &&
+          l.meta?.tool === 'list_devices' &&
+          l.meta?.status === 'ok' &&
+          typeof l.meta?.durationMs === 'number'
+      )
+    ).toBe(true);
+    expect(
+      mcpToolLogs.some(
+        (l) =>
+          l.meta?.actor === 'desktop_ctrl' &&
+          l.meta?.tool === 'control_switch' &&
+          l.meta?.status === 'ok' &&
+          l.meta?.respCode === 100 &&
+          l.meta?.deviceId === deviceId
+      )
+    ).toBe(true);
+    expect(
+      mcpToolLogs.some(
+        (l) =>
+          l.meta?.actor === 'gemini_ro' &&
+          l.meta?.tool === 'control_switch' &&
+          l.meta?.status === 'error'
+      )
+    ).toBe(true);
+    // Normal device whose getdevice reflects switch immediately must NOT trigger extra getswitch
+    expect(gw.sdkCommands.some((c) => c.cmd === 'getswitch')).toBe(false);
+  });
+
+  it('auto-polls getswitch when Gateway getdevice cache remains stale after control_switch (PAN15 bug)', async () => {
+    const sdkCommands: Array<Record<string, unknown>> = [];
+    let cachedBasicVal = 0; // Stale gateway cache until getswitch is called
+    let actualPlugVal = 0;
+
+    const server = http.createServer(async (req, res) => {
+      const url = new URL(req.url || '/', 'http://localhost');
+      if (url.pathname === '/sdk.cgi' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+        const ctrl = (JSON.parse(form.get('json') || '{}') as { control: Record<string, unknown> })
+          .control;
+        sdkCommands.push(ctrl);
+
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        if (ctrl.cmd === 'getinterface') {
+          res.end(
+            JSON.stringify({
+              control: { cmd: 'getinterface', respcode: 100, respmsg: 'OK', uid: 0 },
+              iface: [{ uid: 256, protocol: 1, version: '5.0.6', panid: 'DCE84BE7', isrfbusy: 0 }],
+              hw: { mac: '18CC23004AB4', model: 'PSC03', version: 'v1', revision: '597' }
+            })
+          );
+          return;
+        }
+        if (ctrl.cmd === 'switch') {
+          actualPlugVal = Number(ctrl.val ?? 0);
+          // Simulate PAN15: Gateway does NOT update cachedBasicVal until getswitch is called!
+          res.end(
+            JSON.stringify({
+              control: { cmd: 'switch', respcode: 100, respmsg: 'OK', uid: ctrl.uid }
+            })
+          );
+          return;
+        }
+        if (ctrl.cmd === 'getswitch') {
+          cachedBasicVal = actualPlugVal;
+          res.end(
+            JSON.stringify({
+              control: { cmd: 'getswitch', respcode: 100, respmsg: 'OK', uid: ctrl.uid }
+            })
+          );
+          return;
+        }
+        if (ctrl.cmd === 'getdevice') {
+          res.end(
+            JSON.stringify({
+              control: { cmd: 'getdevice', respcode: 100, respmsg: 'OK', uid: ctrl.uid },
+              device: [
+                {
+                  uid: 260,
+                  code: '01010128',
+                  battery: 255,
+                  channel: [
+                    {
+                      chid: 0,
+                      functype: 22,
+                      ctrltype: 23,
+                      basicvalue: cachedBasicVal,
+                      meter: { watt: 400, voltage: 11700, current: 340, pf: 9900, kwh: 228 }
+                    }
+                  ]
+                }
+              ]
+            })
+          );
+          return;
+        }
+        res.end(JSON.stringify({ control: { cmd: ctrl.cmd, respcode: 100, respmsg: 'OK' } }));
+        return;
+      }
+      if (url.pathname === '/network.cgi') {
+        const q = url.search.slice(1);
+        if (q.startsWith('jsongetall')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ rooms: [], targetNames: { '256.260.0': '外接插座' }, scenes: [] }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('OK<br>done');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const gwPort = (server.address() as net.AddressInfo).port;
+    cleanups.push(() => new Promise<void>((r) => server.close(() => r())));
+
+    const logger = createLogger({ level: 'error', writeToStdout: false });
+    const db = createSqliteDatabase({
+      dbPath: ':memory:',
+      retentionDays: 30,
+      logger,
+      enableAutoRetentionTimer: false
+    });
+    cleanups.push(async () => db.close());
+
+    const deviceRepo = new DeviceRepository(db);
+    const eventRepo = new EventRepository(db);
+    const energyRepo = new EnergyRepository(db);
+    const energyTotalizer = new EnergyTotalizer(db, energyRepo);
+    const ingestion = new IngestionService({ deviceRepo, eventRepo, energyTotalizer, logger });
+
+    deviceRepo.upsertHome({
+      homeId: 'home-main',
+      name: 'Main',
+      provider: 'philio',
+      timezone: 'Asia/Taipei',
+      createdAt: Date.now()
+    });
+
+    const philioConfig = loadPhilioConfig({
+      PHILIO_ENABLED: 'true',
+      PHILIO_HOME_ID: 'home-main',
+      PHILIO_GATEWAY_HOST: '127.0.0.1',
+      PHILIO_GATEWAY_PORT: String(gwPort),
+      PHILIO_GATEWAY_USER: 'admin',
+      PHILIO_GATEWAY_PASS: 'pass',
+      PHILIO_TCP_HOST: '127.0.0.1',
+      PHILIO_TCP_PORT: '0',
+      PHILIO_SYNC_INTERVAL_MS: '0'
+    });
+
+    const provider = new PhilioProvider({
+      config: philioConfig,
+      logger,
+      postSwitchRefreshDelayMs: 5
+    });
+    provider.setEventSink(ingestion);
+    cleanups.push(() => provider.dispose());
+
+    await provider.start();
+    const device = deviceRepo.getDeviceById('philio:18CC23004AB4:260')!;
+    expect(device.channels[0]?.basicValue).toBe(0);
+
+    const res = await provider.executeCommand({
+      kind: 'switch',
+      device: {
+        deviceId: device.deviceId,
+        homeId: device.homeId,
+        provider: device.provider,
+        externalId: device.externalId,
+        powerSource: device.powerSource
+      },
+      channelId: '0',
+      state: 'on'
+    });
+
+    expect(res.status).toBe('ok');
+    expect(res.respCode).toBe(100);
+    expect(sdkCommands.some((c) => c.cmd === 'getswitch' && c.uid === 260)).toBe(true);
+    expect(res.updatedSnapshot?.channels[0]?.basicValue).toBe(255);
+    expect(res.updatedSnapshot?.channels[0]?.stateText).toBe('on');
+
+    if (res.updatedSnapshot) {
+      ingestion.ingestSnapshot(res.updatedSnapshot);
+    }
+    expect(deviceRepo.getDeviceById(device.deviceId)?.channels[0]?.basicValue).toBe(255);
+    expect(deviceRepo.getDeviceById(device.deviceId)?.channels[0]?.stateText).toBe('on');
   });
 });

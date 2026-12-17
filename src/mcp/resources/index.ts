@@ -86,7 +86,7 @@ export function registerIotResources(server: McpServer, queryService: QueryServi
     'iot://summary/overview',
     {
       title: 'Home Overview Summary',
-      description: 'Live environmental readings by room, active switches, today energy usage, and alerts',
+      description: 'Live environmental readings by room, all switches with on/off state (switches) plus activeSwitches, today energy usage, and alerts',
       mimeType: 'application/json'
     },
     async (uri) => ({

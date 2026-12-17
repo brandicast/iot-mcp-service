@@ -5,6 +5,7 @@ import type { AuthPrincipal, Capability } from '../../domain/models.js';
 import { hasRole } from '../../http/auth.js';
 import type { CommandService } from '../../services/command-service.js';
 import type { QueryService } from '../../services/query-service.js';
+import type { Logger } from '../../shared/logger.js';
 import { toEpochMs } from '../../shared/time.js';
 
 function jsonContent(data: unknown) {
@@ -34,8 +35,67 @@ export function registerIotTools(
   server: McpServer,
   principal: AuthPrincipal,
   queryService: QueryService,
-  commandService: CommandService
+  commandService: CommandService,
+  logger?: Logger
 ): void {
+  const loggedTool = <TArgs>(
+    toolName: string,
+    handler: (args: TArgs) => Promise<{
+      isError?: boolean;
+      content: Array<{ type: 'text'; text: string }>;
+    }>
+  ) => {
+    return async (args: TArgs) => {
+      const startedAt = Date.now();
+      try {
+        const out = await handler(args);
+        const durationMs = Date.now() - startedAt;
+        const isErr = out.isError === true;
+        const text = out.content[0]?.text ?? '';
+        let deviceId: string | undefined;
+        let respCode: number | undefined;
+        let resultStatus: string | undefined;
+
+        if (!isErr && text.startsWith('{')) {
+          try {
+            const parsed = JSON.parse(text) as {
+              deviceId?: unknown;
+              result?: { status?: unknown; respCode?: unknown };
+            };
+            if (typeof parsed.deviceId === 'string') deviceId = parsed.deviceId;
+            if (typeof parsed.result?.status === 'string') resultStatus = parsed.result.status;
+            if (typeof parsed.result?.respCode === 'number') respCode = parsed.result.respCode;
+          } catch {
+            // Ignore non-JSON output
+          }
+        }
+
+        logger?.info('MCP tool call', {
+          actor: principal.actorName,
+          role: principal.role,
+          tool: toolName,
+          status: isErr ? 'error' : (resultStatus ?? 'ok'),
+          durationMs,
+          ...(deviceId ? { deviceId } : {}),
+          ...(respCode !== undefined ? { respCode } : {}),
+          ...(isErr && text ? { error: text.slice(0, 160) } : {})
+        });
+        return out;
+      } catch (err) {
+        const durationMs = Date.now() - startedAt;
+        logger?.error('MCP tool call failed', {
+          actor: principal.actorName,
+          role: principal.role,
+          tool: toolName,
+          status: 'error',
+          durationMs,
+          error: err instanceof Error ? err.message : String(err)
+        });
+        throw err;
+      }
+    };
+  };
+
   const ensureRole = (required: AuthRole, toolName: string, payload: unknown): string | null => {
     if (hasRole(principal.role, required)) return null;
     const reason = `Forbidden: tool "${toolName}" requires "${required}" role, but token "${principal.actorName}" has "${principal.role}" role.`;
@@ -62,7 +122,7 @@ export function registerIotTools(
         query: z.string().optional()
       }
     },
-    async (args) => {
+    loggedTool('list_devices', async (args) => {
       const devices = queryService.listDevices({
         homeId: args.home_id,
         room: args.room,
@@ -71,7 +131,7 @@ export function registerIotTools(
         query: args.query
       });
       return jsonContent({ count: devices.length, devices });
-    }
+    })
   );
 
   // 2. get_device_state (readonly)
@@ -84,14 +144,14 @@ export function registerIotTools(
         device_query: z.string().min(1)
       }
     },
-    async (args) => {
+    loggedTool('get_device_state', async (args) => {
       try {
         const device = queryService.getDeviceState(args.device_query);
         return jsonContent({ device });
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 
   // 3. query_events (readonly)
@@ -111,7 +171,7 @@ export function registerIotTools(
         limit: z.number().int().min(1).max(500).optional()
       }
     },
-    async (args) => {
+    loggedTool('query_events', async (args) => {
       const events = queryService.queryEvents({
         homeId: args.home_id,
         deviceId: args.device_id,
@@ -123,7 +183,7 @@ export function registerIotTools(
         limit: args.limit ?? 100
       });
       return jsonContent({ count: events.length, events });
-    }
+    })
   );
 
   // 4. get_alerts (readonly)
@@ -137,13 +197,13 @@ export function registerIotTools(
         stale_hours: z.number().min(0.1).max(720).optional()
       }
     },
-    async (args) => {
+    loggedTool('get_alerts', async (args) => {
       const alerts = queryService.getAlerts({
         homeId: args.home_id,
         staleHours: args.stale_hours
       });
       return jsonContent({ count: alerts.length, alerts });
-    }
+    })
   );
 
   // 5. get_energy_report (readonly)
@@ -161,7 +221,7 @@ export function registerIotTools(
         to: z.union([z.string(), z.number()]).optional()
       }
     },
-    async (args) => {
+    loggedTool('get_energy_report', async (args) => {
       try {
         const report = queryService.getEnergyReport({
           deviceQuery: args.device_id,
@@ -175,7 +235,7 @@ export function registerIotTools(
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 
   // 6. control_switch (control)
@@ -190,7 +250,7 @@ export function registerIotTools(
         channel_id: z.string().optional()
       }
     },
-    async (args) => {
+    loggedTool('control_switch', async (args) => {
       const denied = ensureRole('control', 'control_switch', args);
       if (denied) return errorContent(denied);
       try {
@@ -204,7 +264,7 @@ export function registerIotTools(
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 
   // 7. set_dimmer (control)
@@ -219,7 +279,7 @@ export function registerIotTools(
         channel_id: z.string().optional()
       }
     },
-    async (args) => {
+    loggedTool('set_dimmer', async (args) => {
       const denied = ensureRole('control', 'set_dimmer', args);
       if (denied) return errorContent(denied);
       try {
@@ -233,7 +293,7 @@ export function registerIotTools(
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 
   // 8. trigger_scene (control)
@@ -247,7 +307,7 @@ export function registerIotTools(
         scene_title: z.string().min(1)
       }
     },
-    async (args) => {
+    loggedTool('trigger_scene', async (args) => {
       const denied = ensureRole('control', 'trigger_scene', args);
       if (denied) return errorContent(denied);
       try {
@@ -260,7 +320,7 @@ export function registerIotTools(
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 
   // 9. refresh_device_state (control)
@@ -273,7 +333,7 @@ export function registerIotTools(
         device_query: z.string().min(1)
       }
     },
-    async (args) => {
+    loggedTool('refresh_device_state', async (args) => {
       const denied = ensureRole('control', 'refresh_device_state', args);
       if (denied) return errorContent(denied);
       try {
@@ -288,7 +348,7 @@ export function registerIotTools(
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 
   // 10. set_device_config (admin)
@@ -304,7 +364,7 @@ export function registerIotTools(
         size: z.number().int().refine((n) => [1, 2, 4].includes(n), 'size must be 1, 2, or 4')
       }
     },
-    async (args) => {
+    loggedTool('set_device_config', async (args) => {
       const denied = ensureRole('admin', 'set_device_config', args);
       if (denied) return errorContent(denied);
       try {
@@ -319,6 +379,6 @@ export function registerIotTools(
       } catch (err) {
         return errorContent(err instanceof Error ? err.message : String(err));
       }
-    }
+    })
   );
 }

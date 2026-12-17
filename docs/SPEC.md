@@ -475,7 +475,7 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
 | `iot://homes` | 所有場域清單與線上狀態摘要 |
 | `iot://devices` | 所有裝置清單（含 `device_id`、別名、房間、型號、電源類型、電量與即時狀態） |
 | `iot://devices/{device_id}/state` | 單一裝置完整通道快照、最後上線時間與用電計數器狀態 |
-| `iot://summary/overview` | 全域（或各家）即時摘要：溫濕度／空氣品質、開啟中開關、低電量／異常告警 |
+| `iot://summary/overview` | 全域（或各家）即時摘要：溫濕度／空氣品質、所有開關（`switches` 含 `on`/`off`）與開啟中 `activeSwitches`、低電量／異常告警 |
 
 ### 7.4 MCP Tools
 

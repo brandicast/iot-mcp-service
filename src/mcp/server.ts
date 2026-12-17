@@ -67,7 +67,7 @@ export function createMcpHttpHandler(deps: McpServerDeps): McpHttpHandler {
       }
     );
 
-    registerIotTools(server, principal, deps.queryService, deps.commandService);
+    registerIotTools(server, principal, deps.queryService, deps.commandService, deps.logger);
     registerIotResources(server, deps.queryService);
     registerIotPrompts(server, deps.queryService);
     return server;
