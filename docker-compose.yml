@@ -1,11 +1,11 @@
 version: "3.7"
 
 services:
-  iot_mcp_service:
+  iot-mcp-service:
     build:
       context: .
       network: host
-    container_name: iot_mcp_service
+    container_name: iot-mcp-service
     restart: unless-stopped
     env_file:
       - .env
