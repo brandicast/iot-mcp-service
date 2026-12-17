@@ -76,7 +76,7 @@ function parseMcpTokens(raw: string | undefined): McpTokenConfig[] {
 
 const CoreEnvSchema = z.object({
   HTTP_HOST: z.string().default('0.0.0.0'),
-  HTTP_PORT: z.coerce.number().int().min(0).max(65535).default(3010),
+  HTTP_PORT: z.coerce.number().int().min(0).max(65535).default(7000),
   DB_PATH: z.string().default('./data/iot.db'),
   RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(30),
   LOG_DIR: z.string().default('./logs'),

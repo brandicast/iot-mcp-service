@@ -51,7 +51,7 @@
 | Port / 網路 | 用途 | 備註 |
 | :--- | :--- | :--- |
 | **TCP `9613`** | Philio Gateway 主動事件推播接收 | 新舊服務驗證穩定後，停用舊 `mimosa` 容器並由本服務接手 |
-| **HTTP `3010`**（可於 `.env` 調整） | `/mcp`、`/api/*`、`/api/events/stream`（SSE）、`/`（Dashboard） | 可透過 .env 調整以避免與同主機既有服務衝突 |
+| **HTTP `7000`**（可於 `.env` 調整） | `/mcp`、`/api/*`、`/api/events/stream`（SSE）、`/`（Dashboard） | 可透過 .env 調整以避免與同主機既有服務衝突 |
 | **Mosquitto `1883`** | **保留不動** | 持續提供 VM 其他服務使用；Phase 2 由 `MqttProvider` 訂閱 |
 | **Docker 網路** | 接入共用的內部網路（如 `proxy_net`） | 讓同主機 AI Agent 與反向代理容器可內網互通 |
 
@@ -99,7 +99,7 @@ services:
       - .env
     ports:
       - "9613:9613"
-      - "3010:3010"
+      - "7000:7000"
     volumes:
       - ./data:/app/data
       - ./logs:/app/logs
@@ -127,7 +127,7 @@ flowchart LR
     end
 
     subgraph VM57 ["Docker 主機 (<SERVER_IP>, ~2 GiB RAM)"]
-        subgraph CORE_SVC ["iot_mcp_service (單一容器 :9613 / :3010)"]
+        subgraph CORE_SVC ["iot_mcp_service (單一容器 :9613 / :7000)"]
             P_ADAPTER["PhilioProvider (TCP:9613 + HTTP CGI Queue)"]
             M_ADAPTER["Phase 2: MqttProvider (選配外掛)"]
             BUS["Normalized Event Pipeline & EnergyTotalizer"]
@@ -504,7 +504,7 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
 
 ### 8.1 存取與驗證機制（方案 B：LAN 預設唯讀，寫入解鎖）
 
-1. **預設唯讀瀏覽**：區網內打開 `http://<SERVER_IP>:3010/`（或對應網址）即可直接檢視即時裝置卡片、事件流與用電圖表，無須登入。
+1. **預設唯讀瀏覽**：區網內打開 `http://<SERVER_IP>:7000/`（或對應網址）即可直接檢視即時裝置卡片、事件流與用電圖表，無須登入。
 2. **一鍵密碼解鎖控制／管理**：
    - 當點擊任何開關按鈕、編輯裝置別名／房間或執行 Gateway 同步時，若尚未解鎖，介面彈出精簡密碼框（驗證 `.env` 設定的 `DASHBOARD_ADMIN_PASS_HASH`）。
    - 驗證通過後核發 `HttpOnly; SameSite=Lax` 長效簽章 Cookie（預設 30 天，寫入操作須通過驗證），手機／電腦解鎖一次即可持續操作；介面右上角同步提供「立即鎖定」按鈕。
@@ -536,7 +536,7 @@ SDK v0.39 已正式統一空氣品質、PM、水／瓦斯與喚醒事件碼，De
 | `GET /api/devices` | 公開 (LAN) | 取得所有裝置與通道最新快照 |
 | `GET /api/events` | 公開 (LAN) | 查詢歷史事件（30 天內） |
 | `GET /api/energy/summary` | 公開 (LAN) | 取得今日／本週／本月用電統計（`SUM(delta_kwh)`）與即時功率 |
-| `GET /api/energy/series` | 公開 (LAN) | 取得指定裝置／區間的功率與電量時序資料 |
+| `GET /api/energy/series` | 公開 (LAN) | 取得指定裝置（或省略 `device_id` 取得全部裝置加總）／區間的功率與電量時序資料 |
 | `GET /api/audit` | 公開 (LAN) | 查詢控制稽核日誌 |
 | `GET /api/events/stream` | 公開 (LAN) | SSE 即時事件與裝置狀態更新串流 |
 | `POST /api/devices/:id/command` | **需解鎖** | 發送開關／調光等控制指令 |

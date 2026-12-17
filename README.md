@@ -124,14 +124,14 @@ curl -u "<USER>:<PASS>" "http://<GATEWAY_IP>/network.cgi?getsocketsec"
 
 ## MCP Client 設定（Streamable HTTP）
 
-端點位址：`http://<SERVER_IP>:3010/mcp`（僅限區網或 Docker 內部網路使用，**切勿將 `/mcp` 暴露至公網**）。
+端點位址：`http://<SERVER_IP>:7000/mcp`（僅限區網或 Docker 內部網路使用，**切勿將 `/mcp` 暴露至公網**）。
 
 ```json
 {
   "mcpServers": {
     "iot-home": {
       "type": "streamable-http",
-      "url": "http://<SERVER_IP>:3010/mcp",
+      "url": "http://<SERVER_IP>:7000/mcp",
       "headers": {
         "Authorization": "Bearer <token-from-MCP_TOKENS>"
       }

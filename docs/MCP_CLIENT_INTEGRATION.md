@@ -9,10 +9,10 @@
 - **Server 名稱 / 版本**：`iot-mcp-service` / `1.0.0`
 - **傳輸協定**：**MCP Streamable HTTP**（基於官方 `@modelcontextprotocol/sdk`）
 - **服務端點（依呼叫方位置擇一）**：
-  - **同 VM Docker 內部網路**（如 `gemini_agent`）：`http://iot_mcp_service:3010/mcp`
-  - **區網（LAN）主機**：`http://192.168.68.57:3010/mcp`
-  - **本機開發測試**：`http://localhost:3010/mcp`
-- **健康檢查端點（免認證）**：`GET http://<host>:3010/api/health`
+  - **同 VM Docker 內部網路**（如 `gemini_agent`）：`http://iot_mcp_service:7000/mcp`
+  - **區網（LAN）主機**：`http://192.168.68.57:7000/mcp`
+  - **本機開發測試**：`http://localhost:7000/mcp`
+- **健康檢查端點（免認證）**：`GET http://<host>:7000/api/health`
 
 > [!IMPORTANT]
 > `/mcp` 端點僅供 LAN 或 Docker 內部網路存取，**切勿透過 Cloudflare Tunnel、Ngrok 或 Nginx 對公網暴露**。
@@ -300,7 +300,7 @@ from urllib.parse import quote
 from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 
-MCP_URL = os.environ.get("IOT_MCP_URL", "http://iot_mcp_service:3010/mcp")
+MCP_URL = os.environ.get("IOT_MCP_URL", "http://iot_mcp_service:7000/mcp")
 MCP_TOKEN = os.environ["IOT_MCP_TOKEN"]
 
 
@@ -351,7 +351,7 @@ if __name__ == "__main__":
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 
-const mcpUrl = new URL(process.env.IOT_MCP_URL ?? 'http://localhost:3010/mcp');
+const mcpUrl = new URL(process.env.IOT_MCP_URL ?? 'http://localhost:7000/mcp');
 const token = process.env.IOT_MCP_TOKEN!;
 
 const transport = new StreamableHTTPClientTransport(mcpUrl, {
@@ -388,7 +388,7 @@ await client.close();
   "mcpServers": {
     "iot-home": {
       "type": "streamable-http",
-      "url": "http://192.168.68.57:3010/mcp",
+      "url": "http://192.168.68.57:7000/mcp",
       "headers": {
         "Authorization": "Bearer <token-from-MCP_TOKENS>"
       }
@@ -403,7 +403,7 @@ await client.close();
 
 ```bash
 # Step 1: Initialize（從回應標頭記下 mcp-session-id）
-curl -i -X POST "http://localhost:3010/mcp" \
+curl -i -X POST "http://localhost:7000/mcp" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -419,7 +419,7 @@ curl -i -X POST "http://localhost:3010/mcp" \
   }'
 
 # Step 2: 發送 notifications/initialized（帶入上一步取得之 SESSION_ID）
-curl -s -X POST "http://localhost:3010/mcp" \
+curl -s -X POST "http://localhost:7000/mcp" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -427,7 +427,7 @@ curl -s -X POST "http://localhost:3010/mcp" \
   -d '{ "jsonrpc": "2.0", "method": "notifications/initialized" }'
 
 # Step 3: 呼叫 Tool（例如 list_devices）
-curl -s -X POST "http://localhost:3010/mcp" \
+curl -s -X POST "http://localhost:7000/mcp" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -440,7 +440,7 @@ curl -s -X POST "http://localhost:3010/mcp" \
   }'
 
 # Step 4: 結束 Session
-curl -s -X DELETE "http://localhost:3010/mcp" \
+curl -s -X DELETE "http://localhost:7000/mcp" \
   -H "Authorization: Bearer <TOKEN>" \
   -H "mcp-session-id: <SESSION_ID>"
 ```

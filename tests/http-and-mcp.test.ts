@@ -220,6 +220,17 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     };
     expect(healthBody.version).toMatch(/^v\d+\.\d+\.\d+\+(\d{8}\.\d{2}|dev)$/);
     expect(healthBody.buildInfo?.version).toBe(healthBody.version);
+    expect(loadCoreConfig({}).httpPort).toBe(7000);
+
+    const aggSeriesRes = await fetch(`${baseUrl}/api/energy/series?hours=24`);
+    expect(aggSeriesRes.status).toBe(200);
+    const aggSeriesBody = (await aggSeriesRes.json()) as {
+      series: Array<{ deviceId: string; channelId: string; watt: number | null }>;
+    };
+    expect(aggSeriesBody.series.length).toBeGreaterThanOrEqual(1);
+    expect(aggSeriesBody.series[0]!.deviceId).toBe('__all__');
+    expect(aggSeriesBody.series[0]!.channelId).toBe('all');
+    expect(aggSeriesBody.series[0]!.watt).toBe(32);
 
     const devRes = await fetch(`${baseUrl}/api/devices`);
     expect(devRes.status).toBe(200);
