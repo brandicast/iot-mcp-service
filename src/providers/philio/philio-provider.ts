@@ -289,9 +289,13 @@ export class PhilioProvider implements IoTProvider {
 
       const chid = Number(command.channelId ?? 0) || 0;
       await this.queue.enqueue(`refresh:${uid}`, async () => {
-        // Query switch & meter/sensor best-effort, then pull full device object
+        // Query switch & meter (both kWh and Watt) / sensor best-effort, then pull full device object.
+        // Skip raw getmeter for corrupted-meter devices (e.g. PAN03); refreshDeviceState calibrates them safely.
         await this.cgi.sdkCommand({ cmd: 'getswitch', uid, chid }).catch(() => null);
-        await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 2 }).catch(() => null);
+        if (!this.corruptedMeterState.has(uid)) {
+          await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 0 }).catch(() => null);
+          await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 2 }).catch(() => null);
+        }
         await this.cgi.sdkCommand({ cmd: 'getsensorval', uid }).catch(() => null);
       });
 

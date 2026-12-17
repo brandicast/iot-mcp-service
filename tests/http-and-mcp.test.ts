@@ -547,10 +547,23 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     expect(gw.sdkCommands.some((c) => c.cmd === 'getswitch')).toBe(false);
   });
 
-  it('auto-polls getswitch when Gateway getdevice cache remains stale after control_switch (PAN15 bug)', async () => {
+  interface Pan15Harness {
+    sdkCommands: Array<Record<string, unknown>>;
+    provider: PhilioProvider;
+    ingestion: IngestionService;
+    deviceRepo: DeviceRepository;
+    energyRepo: EnergyRepository;
+    setActualMeter(meter: { kwh?: number; watt?: number }): void;
+  }
+
+  async function setupPan15Harness(): Promise<Pan15Harness> {
     const sdkCommands: Array<Record<string, unknown>> = [];
     let cachedBasicVal = 0; // Stale gateway cache until getswitch is called
     let actualPlugVal = 0;
+    let cachedKwh = 228;
+    let cachedWatt = 400;
+    let actualKwh = 228;
+    let actualWatt = 400;
 
     const server = http.createServer(async (req, res) => {
       const url = new URL(req.url || '/', 'http://localhost');
@@ -592,6 +605,16 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
           );
           return;
         }
+        if (ctrl.cmd === 'getmeter') {
+          if (Number(ctrl.val) === 0) cachedKwh = actualKwh;
+          if (Number(ctrl.val) === 2) cachedWatt = actualWatt;
+          res.end(
+            JSON.stringify({
+              control: { cmd: 'getmeter', respcode: 100, respmsg: 'OK', uid: ctrl.uid }
+            })
+          );
+          return;
+        }
         if (ctrl.cmd === 'getdevice') {
           res.end(
             JSON.stringify({
@@ -607,7 +630,7 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
                       functype: 22,
                       ctrltype: 23,
                       basicvalue: cachedBasicVal,
-                      meter: { watt: 400, voltage: 11700, current: 340, pf: 9900, kwh: 228 }
+                      meter: { watt: cachedWatt, voltage: 11700, current: 340, pf: 99, kwh: cachedKwh }
                     }
                   ]
                 }
@@ -682,6 +705,22 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     cleanups.push(() => provider.dispose());
 
     await provider.start();
+
+    return {
+      sdkCommands,
+      provider,
+      ingestion,
+      deviceRepo,
+      energyRepo,
+      setActualMeter(meter) {
+        if (meter.kwh !== undefined) actualKwh = meter.kwh;
+        if (meter.watt !== undefined) actualWatt = meter.watt;
+      }
+    };
+  }
+
+  it('auto-polls getswitch when Gateway getdevice cache remains stale after control_switch (PAN15 bug)', async () => {
+    const { sdkCommands, provider, ingestion, deviceRepo } = await setupPan15Harness();
     const device = deviceRepo.getDeviceById('philio:18CC23004AB4:260')!;
     expect(device.channels[0]?.basicValue).toBe(0);
 
@@ -709,5 +748,45 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     }
     expect(deviceRepo.getDeviceById(device.deviceId)?.channels[0]?.basicValue).toBe(255);
     expect(deviceRepo.getDeviceById(device.deviceId)?.channels[0]?.stateText).toBe('on');
+  });
+
+  it('queries both getmeter val=0 (kWh) and val=2 (Watt) during refresh_state for AC metering devices', async () => {
+    const { sdkCommands, provider, ingestion, deviceRepo, energyRepo, setActualMeter } =
+      await setupPan15Harness();
+    const device = deviceRepo.getDeviceById('philio:18CC23004AB4:260')!;
+
+    // Hardware consumed +1.50 kWh and is now drawing 843.0 W, while Gateway cache is still stale at 2.28 kWh / 40.0 W
+    setActualMeter({ kwh: 378, watt: 8430 });
+
+    const res = await provider.executeCommand({
+      kind: 'refresh_state',
+      device: {
+        deviceId: device.deviceId,
+        homeId: device.homeId,
+        provider: device.provider,
+        externalId: device.externalId,
+        powerSource: device.powerSource
+      },
+      channelId: '0'
+    });
+
+    expect(res.status).toBe('ok');
+    expect(res.respCode).toBe(100);
+    expect(sdkCommands.some((c) => c.cmd === 'getmeter' && c.uid === 260 && c.val === 0)).toBe(true);
+    expect(sdkCommands.some((c) => c.cmd === 'getmeter' && c.uid === 260 && c.val === 2)).toBe(true);
+    expect(res.updatedSnapshot?.channels[0]?.meter?.kwh).toBe(3.78);
+    expect(res.updatedSnapshot?.channels[0]?.meter?.watt).toBe(843);
+
+    if (res.updatedSnapshot) {
+      ingestion.ingestSnapshot(res.updatedSnapshot);
+    }
+    const summary = energyRepo.getSummaryByRange({
+      fromMs: Date.now() - 60_000,
+      toMs: Date.now() + 60_000,
+      deviceId: device.deviceId
+    });
+    expect(summary[0]?.periodKwh).toBe(1.5);
+    expect(summary[0]?.latestWatt).toBe(843);
+    expect(summary[0]?.lifetimeKwh).toBe(3.78);
   });
 });
