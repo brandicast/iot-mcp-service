@@ -335,4 +335,64 @@ describe('EnergyTotalizer & Retention Policy', () => {
 
     db.close();
   });
+
+  it('computes aggregated all-devices power timeline seeded from pre-window state', () => {
+    const { db, energyRepo, energyTotalizer, ingestion } = setupDb();
+    const devA = 'philio:001122334455:260';
+    const devB = 'philio:001122334455:264';
+    const baseTime = Date.now() - 100_000;
+
+    ingestion.ingestSnapshot({
+      deviceId: devB,
+      homeId: 'home-main',
+      provider: 'philio',
+      externalId: '001122334455:264',
+      productCode: '0101010F',
+      modelName: 'Philio PAN03',
+      powerSource: 'ac',
+      batteryLevel: null,
+      lowBattery: false,
+      onlineStatus: 'online',
+      lastSeenAt: baseTime,
+      rawMetaJson: '{}',
+      channels: []
+    });
+
+    // Seed devA before window at 40 W
+    energyTotalizer.record({
+      deviceId: devA,
+      channelId: '0',
+      meter: { watt: 40, kwh: 1.0 },
+      sampledAt: baseTime
+    });
+
+    const fromMs = baseTime + 10_000;
+    const toMs = baseTime + 90_000;
+
+    // Inside window: devB turns on at 100 W -> total 140 W
+    energyTotalizer.record({
+      deviceId: devB,
+      channelId: '0',
+      meter: { watt: 100, kwh: 5.0 },
+      sampledAt: baseTime + 30_000
+    });
+
+    // Inside window: devA drops to 10 W -> total 110 W
+    energyTotalizer.record({
+      deviceId: devA,
+      channelId: '0',
+      meter: { watt: 10, kwh: 1.05 },
+      sampledAt: baseTime + 60_000
+    });
+
+    const series = energyRepo.getAggregatedSeries({ fromMs, toMs });
+    expect(series.map((p) => ({ watt: p.watt, deviceId: p.deviceId }))).toEqual([
+      { watt: 40, deviceId: '__all__' },
+      { watt: 140, deviceId: '__all__' },
+      { watt: 110, deviceId: '__all__' }
+    ]);
+    expect(series[0]!.sampledAt).toBe(fromMs);
+
+    db.close();
+  });
 });

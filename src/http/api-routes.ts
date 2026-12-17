@@ -222,6 +222,7 @@ export function createApiRouter(deps: ApiRouterDeps) {
       }
 
       if (method === 'GET' && path === '/api/energy/series') {
+        const homeId = url.searchParams.get('home_id') || undefined;
         const deviceId = url.searchParams.get('device_id') || undefined;
         const channelId = url.searchParams.get('channel_id') || undefined;
         const hoursParam = url.searchParams.get('hours');
@@ -230,6 +231,7 @@ export function createApiRouter(deps: ApiRouterDeps) {
         const maxPointsParam = url.searchParams.get('max_points');
 
         const series = deps.queryService.getEnergySeries({
+          homeId,
           deviceId,
           channelId,
           hours: hoursParam ? Number(hoursParam) : 24,

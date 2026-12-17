@@ -425,15 +425,16 @@ function populateDeviceSelectors() {
       d.channels.some((c) => c.capability === 'power_meter' || c.capability === 'switch')
   );
   const currentEnergyId = els.energyDeviceSelect.value;
-  els.energyDeviceSelect.innerHTML = meterDevices.length
-    ? meterDevices
-        .map((d) => {
-          const label = d.alias || d.modelName || d.deviceId;
-          const sel = d.deviceId === currentEnergyId ? 'selected' : '';
-          return `<option value="${escapeHtml(d.deviceId)}" ${sel}>${escapeHtml(label)}</option>`;
-        })
-        .join('')
-    : '<option value="">無計量裝置</option>';
+  const hasCurrent = meterDevices.some((d) => d.deviceId === currentEnergyId);
+  const energyOpts = [
+    `<option value="" ${!hasCurrent ? 'selected' : ''}>全部裝置（加總）</option>`
+  ];
+  for (const d of meterDevices) {
+    const label = d.alias || d.modelName || d.deviceId;
+    const sel = d.deviceId === currentEnergyId ? 'selected' : '';
+    energyOpts.push(`<option value="${escapeHtml(d.deviceId)}" ${sel}>${escapeHtml(label)}</option>`);
+  }
+  els.energyDeviceSelect.innerHTML = energyOpts.join('');
 }
 
 async function loadEnergyTab() {
@@ -488,24 +489,26 @@ async function loadEnergyTab() {
 
 async function loadEnergySeries() {
   const deviceId = els.energyDeviceSelect.value;
-  if (!deviceId) {
-    els.energyChart.innerHTML = '';
-    return;
+  const params = new URLSearchParams({ hours: String(state.seriesHours) });
+  if (deviceId) {
+    params.set('device_id', deviceId);
   }
-  const res = await apiJson(
-    `/api/energy/series?device_id=${encodeURIComponent(deviceId)}&hours=${state.seriesHours}`
-  );
-  renderEnergyChart(res.series || []);
+  if (state.selectedHomeId) {
+    params.set('home_id', state.selectedHomeId);
+  }
+  const res = await apiJson(`/api/energy/series?${params.toString()}`);
+  renderEnergyChart(res.series || [], !deviceId);
 }
 
-function renderEnergyChart(series) {
+function renderEnergyChart(series, isAllDevices = false) {
   const svg = els.energyChart;
   if (!series.length) {
     svg.innerHTML = '<text x="400" y="110" text-anchor="middle" fill="#94a3b8" font-size="14">此區間尚無功率樣本</text>';
     return;
   }
   const watts = series.map((p) => p.watt ?? 0);
-  const maxW = Math.max(10, ...watts);
+  const actualMaxW = Math.max(0, ...watts);
+  const maxW = Math.max(10, actualMaxW);
   const minTs = series[0].sampledAt;
   const maxTs = Math.max(minTs + 1, series[series.length - 1].sampledAt);
   const w = 800;
@@ -540,7 +543,7 @@ function renderEnergyChart(series) {
       </linearGradient>
     </defs>
     <line x1="${pad}" y1="${h - pad}" x2="${w - pad}" y2="${h - pad}" stroke="#7B9098" stroke-opacity="0.4" />
-    <text x="${pad}" y="16" fill="#7B9098" font-size="11">峰值 ${maxW.toFixed(1)} W (${series.length} 點)</text>
+    <text x="${pad}" y="16" fill="#7B9098" font-size="11">${isAllDevices ? '全部裝置加總 · ' : ''}峰值 ${actualMaxW.toFixed(1)} W (${series.length} 點)</text>
     ${areaPoints ? `<polygon fill="url(#energyAreaGrad)" points="${areaPoints}" />` : ''}
     <polyline fill="none" stroke="#B8D0ED" stroke-width="2.4" points="${polyline}" />
     ${resets}

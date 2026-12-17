@@ -147,6 +147,7 @@ export class QueryService {
   }
 
   getEnergySeries(params: {
+    homeId?: string;
     deviceId?: string;
     channelId?: string;
     fromMs?: number;
@@ -157,12 +158,23 @@ export class QueryService {
     const toMs = params.toMs ?? Date.now();
     const hours = params.hours ?? 24;
     const fromMs = params.fromMs ?? toMs - hours * 3_600_000;
+    const maxPoints = params.maxPoints ?? 300;
+
+    if (!params.deviceId || params.deviceId === '__all__') {
+      return this.energyRepo.getAggregatedSeries({
+        homeId: params.homeId,
+        fromMs,
+        toMs,
+        maxPoints
+      });
+    }
+
     return this.energyRepo.getSeries({
       deviceId: params.deviceId,
       channelId: params.channelId,
       fromMs,
       toMs,
-      maxPoints: params.maxPoints ?? 300
+      maxPoints
     });
   }
 

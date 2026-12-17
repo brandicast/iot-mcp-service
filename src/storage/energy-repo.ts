@@ -292,22 +292,140 @@ export class EnergyRepository {
       sampledAt: r.sampled_at
     }));
 
-    const maxPoints = params.maxPoints ?? 300;
-    if (mapped.length <= maxPoints || maxPoints <= 2) {
-      return mapped;
+    return downsampleSeries(mapped, params.maxPoints ?? 300);
+  }
+
+  getAggregatedSeries(params: {
+    homeId?: string;
+    fromMs: number;
+    toMs: number;
+    maxPoints?: number;
+  }): EnergySampleRecord[] {
+    const homeClause = params.homeId ? 'AND d.home_id = ?' : '';
+    const homeArgs = params.homeId ? [params.homeId] : [];
+
+    // Seed each channel's last-known watt prior to fromMs
+    const seedRows = this.db.raw
+      .prepare(`
+        SELECT device_id, channel_id, watt
+        FROM (
+          SELECT
+            s.device_id,
+            s.channel_id,
+            s.watt,
+            ROW_NUMBER() OVER (
+              PARTITION BY s.device_id, s.channel_id
+              ORDER BY s.sampled_at DESC, s.id DESC
+            ) AS rn
+          FROM energy_samples s
+          INNER JOIN devices d ON d.device_id = s.device_id
+          WHERE s.sampled_at < ? AND s.watt IS NOT NULL ${homeClause}
+        )
+        WHERE rn = 1
+      `)
+      .all(params.fromMs, ...homeArgs) as unknown as Array<{
+      device_id: string;
+      channel_id: string;
+      watt: number;
+    }>;
+
+    const lastWattByKey = new Map<string, number>();
+    for (const r of seedRows) {
+      lastWattByKey.set(`${r.device_id}:${r.channel_id}`, r.watt);
     }
 
-    // Evenly downsample preserving first, last, and reset markers
-    const step = (mapped.length - 1) / (maxPoints - 1);
-    const sampled: EnergySampleRecord[] = [];
-    let lastIdx = -1;
-    for (let i = 0; i < maxPoints; i++) {
-      const idx = Math.min(mapped.length - 1, Math.round(i * step));
-      if (idx !== lastIdx) {
-        sampled.push(mapped[idx]!);
-        lastIdx = idx;
+    const sumWatts = (): number => {
+      let total = 0;
+      for (const w of lastWattByKey.values()) {
+        total += w;
+      }
+      return Number(total.toFixed(2));
+    };
+
+    const windowRows = this.db.raw
+      .prepare(`
+        SELECT s.*
+        FROM energy_samples s
+        INNER JOIN devices d ON d.device_id = s.device_id
+        WHERE s.sampled_at >= ? AND s.sampled_at <= ? ${homeClause}
+        ORDER BY s.sampled_at ASC, s.id ASC
+      `)
+      .all(params.fromMs, params.toMs, ...homeArgs) as unknown as SampleRow[];
+
+    const points: EnergySampleRecord[] = [];
+    const mkPoint = (
+      sampledAt: number,
+      watt: number,
+      deltaKwh = 0,
+      isResetDetected = false
+    ): EnergySampleRecord => ({
+      deviceId: '__all__',
+      channelId: 'all',
+      watt,
+      voltage: null,
+      currentMa: null,
+      pf: null,
+      rawKwh: null,
+      deltaKwh,
+      lifetimeKwh: null,
+      isResetDetected,
+      sampledAt
+    });
+
+    if (windowRows.length === 0) {
+      if (lastWattByKey.size > 0) {
+        const steadyWatt = sumWatts();
+        points.push(mkPoint(params.fromMs, steadyWatt));
+        if (params.toMs > params.fromMs) {
+          points.push(mkPoint(params.toMs, steadyWatt));
+        }
+      }
+      return points;
+    }
+
+    if (lastWattByKey.size > 0 && windowRows[0]!.sampled_at > params.fromMs) {
+      points.push(mkPoint(params.fromMs, sumWatts()));
+    }
+
+    for (const r of windowRows) {
+      const key = `${r.device_id}:${r.channel_id}`;
+      if (r.watt !== null) {
+        lastWattByKey.set(key, r.watt);
+      }
+      const totalWatt = sumWatts();
+      const reset = r.is_reset_detected === 1;
+      const prev = points[points.length - 1];
+      if (prev && prev.sampledAt === r.sampled_at) {
+        prev.watt = totalWatt;
+        prev.deltaKwh = Number((prev.deltaKwh + r.delta_kwh).toFixed(4));
+        prev.isResetDetected = prev.isResetDetected || reset;
+      } else {
+        points.push(mkPoint(r.sampled_at, totalWatt, Number(r.delta_kwh.toFixed(4)), reset));
       }
     }
-    return sampled;
+
+    return downsampleSeries(points, params.maxPoints ?? 300);
   }
+}
+
+function downsampleSeries(
+  mapped: EnergySampleRecord[],
+  maxPoints: number
+): EnergySampleRecord[] {
+  if (mapped.length <= maxPoints || maxPoints <= 2) {
+    return mapped;
+  }
+
+  // Evenly downsample preserving first, last, and reset markers
+  const step = (mapped.length - 1) / (maxPoints - 1);
+  const sampled: EnergySampleRecord[] = [];
+  let lastIdx = -1;
+  for (let i = 0; i < maxPoints; i++) {
+    const idx = Math.min(mapped.length - 1, Math.round(i * step));
+    if (idx !== lastIdx) {
+      sampled.push(mapped[idx]!);
+      lastIdx = idx;
+    }
+  }
+  return sampled;
 }
