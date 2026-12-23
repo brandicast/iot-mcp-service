@@ -74,29 +74,31 @@ export class IngestionService implements ProviderEventSink {
       return { deduplicated: true };
     }
 
-    this.deviceRepo.updateDeviceFromEvent(
-      event.deviceId,
-      event.homeId,
-      event.provider,
-      event.externalId,
-      {
-        lastSeenAt: event.occurredAt,
-        onlineStatus: 'online',
-        powerSource: event.powerSource,
-        batteryLevel: event.batteryLevel,
-        lowBattery: event.lowBattery,
-        channel: {
-          channelId: event.channelId,
-          capability: event.capability,
-          stateText: event.stateText ?? event.summary,
-          numericValue: event.numericValue,
-          unit: event.unit,
-          basicValue: event.basicValue ?? null,
-          rawChannelJson: event.rawJson,
-          lastReportAt: event.occurredAt
+    if (!event.skipDeviceUpsert) {
+      this.deviceRepo.updateDeviceFromEvent(
+        event.deviceId,
+        event.homeId,
+        event.provider,
+        event.externalId,
+        {
+          lastSeenAt: event.occurredAt,
+          onlineStatus: 'online',
+          powerSource: event.powerSource,
+          batteryLevel: event.batteryLevel,
+          lowBattery: event.lowBattery,
+          channel: {
+            channelId: event.channelId,
+            capability: event.capability,
+            stateText: event.stateText ?? event.summary,
+            numericValue: event.numericValue,
+            unit: event.unit,
+            basicValue: event.basicValue ?? null,
+            rawChannelJson: event.rawJson,
+            lastReportAt: event.occurredAt
+          }
         }
-      }
-    );
+      );
+    }
 
     if (event.meter && hasMeterData(event.meter)) {
       const res = this.energyTotalizer.record({
@@ -122,9 +124,11 @@ export class IngestionService implements ProviderEventSink {
     }
 
     this.onBroadcast?.('event', { event });
-    const updated = this.deviceRepo.getDeviceById(event.deviceId);
-    if (updated) {
-      this.onBroadcast?.('device_update', { device: updated });
+    if (!event.skipDeviceUpsert) {
+      const updated = this.deviceRepo.getDeviceById(event.deviceId);
+      if (updated) {
+        this.onBroadcast?.('device_update', { device: updated });
+      }
     }
 
     return { deduplicated: false };

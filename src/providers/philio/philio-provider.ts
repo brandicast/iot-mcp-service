@@ -5,6 +5,7 @@ import type {
   NormalizedChannelSnapshot,
   NormalizedDeviceSnapshot,
   ProviderHealthStatus,
+  RoutineSummary,
   SceneSummary
 } from '../../domain/models.js';
 import type { IoTProvider, ProviderEventSink } from '../../domain/provider.js';
@@ -18,11 +19,13 @@ import type { PhilioConfig } from './config.js';
 import {
   decodeDeviceSnapshot,
   decodeEventLogEntry,
+  decodeMacroEventEntry,
   isCorruptedPhilioMeter,
   parseJsonGetAllMetadata,
   type GatewayMetadata,
   type RawPhilioDevice,
-  type RawPhilioEventLogEntry
+  type RawPhilioEventLogEntry,
+  type RawPhilioMacroEventEntry
 } from './decoder.js';
 import { PhilioTcpReceiver } from './tcp-receiver.js';
 
@@ -81,7 +84,8 @@ export class PhilioProvider implements IoTProvider {
   private cachedMetadata: GatewayMetadata = {
     roomByUid: new Map(),
     targetNames: new Map(),
-    scenes: []
+    scenes: [],
+    routines: []
   };
   private syncTimer: NodeJS.Timeout | null = null;
 
@@ -112,7 +116,9 @@ export class PhilioProvider implements IoTProvider {
       port: deps.config.tcpPort,
       maxBufferBytes: deps.config.tcpMaxBufferBytes,
       logger: deps.logger,
-      onEvent: (mac, entry, receivedAtMs) => this.handleTcpEvent(mac, entry, receivedAtMs)
+      onEvent: (mac, entry, receivedAtMs) => this.handleTcpEvent(mac, entry, receivedAtMs),
+      onMacroEvent: (mac, entry, receivedAtMs) =>
+        this.handleTcpMacroEvent(mac, entry, receivedAtMs)
     });
     this.postSwitchRefreshDelayMs = deps.postSwitchRefreshDelayMs ?? 500;
     this.corruptedMeterPollDelayMs = deps.corruptedMeterPollDelayMs ?? 250;
@@ -188,7 +194,7 @@ export class PhilioProvider implements IoTProvider {
     }
 
     if (allMeta) {
-      this.cachedMetadata = parseJsonGetAllMetadata(allMeta, this.homeId);
+      this.cachedMetadata = parseJsonGetAllMetadata(allMeta, this.homeId, this.gatewayMac);
     }
 
     const rawDevices = Array.isArray(devRes.device) ? devRes.device : [];
@@ -234,7 +240,8 @@ export class PhilioProvider implements IoTProvider {
     this.logger.info('Philio gateway device sync completed', {
       homeId: this.homeId,
       deviceCount: snapshots.length,
-      scenesCount: this.cachedMetadata.scenes.length
+      scenesCount: this.cachedMetadata.scenes.length,
+      routinesCount: this.cachedMetadata.routines.length
     });
     return snapshots;
   }
@@ -398,11 +405,21 @@ export class PhilioProvider implements IoTProvider {
   async listScenes(): Promise<SceneSummary[]> {
     try {
       const allMeta = await this.cgi.networkJson('jsongetall');
-      this.cachedMetadata = parseJsonGetAllMetadata(allMeta, this.homeId);
+      this.cachedMetadata = parseJsonGetAllMetadata(allMeta, this.homeId, this.gatewayMac);
     } catch {
       // Fall back to cached scenes when offline
     }
     return this.cachedMetadata.scenes;
+  }
+
+  async listRoutines(): Promise<RoutineSummary[]> {
+    try {
+      const allMeta = await this.cgi.networkJson('jsongetall');
+      this.cachedMetadata = parseJsonGetAllMetadata(allMeta, this.homeId, this.gatewayMac);
+    } catch {
+      // Fall back to cached routines when offline
+    }
+    return this.cachedMetadata.routines;
   }
 
   async catchUpEvents(): Promise<number> {
@@ -590,6 +607,25 @@ export class PhilioProvider implements IoTProvider {
       receivedAtMs
     });
 
+    this.eventSink?.ingestEvent(normalized);
+  }
+
+  private handleTcpMacroEvent(
+    mac: string,
+    entry: RawPhilioMacroEventEntry,
+    receivedAtMs: number
+  ): void {
+    const effectiveMac = mac && mac !== '000000000000' ? normalizeMac(mac) : this.gatewayMac;
+    if (effectiveMac !== '000000000000' && this.gatewayMac === '000000000000') {
+      this.gatewayMac = effectiveMac;
+    }
+
+    const normalized = decodeMacroEventEntry({
+      gatewayMac: effectiveMac,
+      homeId: this.homeId,
+      entry,
+      receivedAtMs
+    });
     this.eventSink?.ingestEvent(normalized);
   }
 

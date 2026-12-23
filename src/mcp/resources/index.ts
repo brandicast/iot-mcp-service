@@ -99,4 +99,26 @@ export function registerIotResources(server: McpServer, queryService: QueryServi
       ]
     })
   );
+
+  server.registerResource(
+    'routines',
+    'iot://routines',
+    {
+      title: 'Gateway Routines',
+      description: 'All configured schedules, macros, and scenes with resolved device aliases, rooms, triggers, and actions',
+      mimeType: 'application/json'
+    },
+    async (uri) => {
+      const routines = await queryService.listRoutines();
+      return {
+        contents: [
+          {
+            uri: uri.href,
+            mimeType: 'application/json',
+            text: JSON.stringify({ count: routines.length, routines }, null, 2)
+          }
+        ]
+      };
+    }
+  );
 }

@@ -37,6 +37,7 @@
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="overview" role="tab" aria-selected="true">總覽裝置</button>
     <button class="tab" data-tab="energy" role="tab" aria-selected="false">用電計量</button>
+    <button class="tab" data-tab="routines" role="tab" aria-selected="false">自動化排程</button>
     <button class="tab" data-tab="events" role="tab" aria-selected="false">事件與稽核</button>
     <button class="tab" data-tab="gateway" role="tab" aria-selected="false">裝置與閘道</button>
   </nav>
@@ -128,6 +129,23 @@
       </div>
     </section>
 
+    <!-- TAB: ROUTINES -->
+    <section id="tab-routines" class="tab-panel">
+      <div class="toolbar">
+        <div id="routineKindChips" class="chip-row"></div>
+        <div class="toolbar-inline">
+          <input
+            id="routineSearch"
+            class="input-search"
+            type="search"
+            placeholder="搜尋排程名稱、裝置或房間..."
+          />
+          <button id="refreshRoutinesBtn" class="btn btn-sm btn-outline" type="button">重新整理</button>
+        </div>
+      </div>
+      <div id="routinesGrid" class="routines-grid"></div>
+    </section>
+
     <!-- TAB 3: EVENTS & AUDIT -->
     <section id="tab-events" class="tab-panel">
       <div class="subtab-bar">
@@ -152,6 +170,7 @@
               <option value="air_quality">空氣品質 (air_quality)</option>
               <option value="power_meter">電力 (power_meter)</option>
               <option value="device_wakeup">裝置喚醒 (device_wakeup)</option>
+              <option value="system">系統 / 自動化 (system)</option>
             </select>
             <button id="refreshEventsBtn" class="btn btn-sm btn-outline" type="button">重新整理</button>
           </div>

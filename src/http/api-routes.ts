@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { CoreConfig } from '../config/config.js';
-import type { AuthPrincipal, Capability } from '../domain/models.js';
+import type { AuthPrincipal, Capability, RoutineKind } from '../domain/models.js';
 import type { ProviderRegistry } from '../domain/provider.js';
 import type { CommandService } from '../services/command-service.js';
 import type { QueryService } from '../services/query-service.js';
@@ -276,6 +276,39 @@ export function createApiRouter(deps: ApiRouterDeps) {
         const homeId = url.searchParams.get('home_id') || undefined;
         const scenes = await deps.queryService.listScenes(homeId);
         sendJson(res, 200, { scenes });
+        return true;
+      }
+
+      if (method === 'GET' && path === '/api/routines') {
+        const homeId = url.searchParams.get('home_id') || undefined;
+        const rawKind = url.searchParams.get('kind');
+        let kind: RoutineKind | undefined;
+        if (rawKind !== null && rawKind !== '') {
+          if (rawKind !== 'scene' && rawKind !== 'macro' && rawKind !== 'schedule') {
+            throw new ValidationError(
+              `Invalid routine kind "${rawKind}". Expected one of: scene, macro, schedule.`
+            );
+          }
+          kind = rawKind;
+        }
+        const rawEnabled = url.searchParams.get('enabled');
+        const enabled =
+          rawEnabled === 'true' ? true : rawEnabled === 'false' ? false : undefined;
+        const query = url.searchParams.get('q') || undefined;
+
+        const routines = await deps.queryService.listRoutines({
+          homeId,
+          kind,
+          enabled,
+          query
+        });
+        const counts = {
+          total: routines.length,
+          scene: routines.filter((r) => r.kind === 'scene').length,
+          macro: routines.filter((r) => r.kind === 'macro').length,
+          schedule: routines.filter((r) => r.kind === 'schedule').length
+        };
+        sendJson(res, 200, { routines, counts });
         return true;
       }
 

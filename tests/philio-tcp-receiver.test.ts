@@ -136,6 +136,45 @@ describe('PhilioTcpReceiver', () => {
     ).toBe(true);
     expect(debugLogs.some((l) => l.msg === 'Philio TCP client disconnected')).toBe(true);
   });
+
+  it('dispatches macroEventLog[] entries via onMacroEvent and counts them in eventsDecoded', async () => {
+    const macroEvents: Array<{ mac: string; name?: string; scene?: string }> = [];
+    const logger = createLogger({ level: 'error', writeToStdout: false });
+
+    const receiver = new PhilioTcpReceiver({
+      host: '127.0.0.1',
+      port: 0,
+      maxBufferBytes: 64 * 1024,
+      logger,
+      onEvent: () => {},
+      onMacroEvent: (mac, entry) => {
+        macroEvents.push({ mac, name: entry.name, scene: entry.scene });
+      }
+    });
+    receivers.push(receiver);
+    const port = await receiver.start();
+
+    await new Promise<void>((resolve, reject) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port }, () => {
+        sock.write(
+          `${JSON.stringify({
+            mac: '18:CC:23:00:4A:B4',
+            macroEventLog: [
+              { name: '每天早上五點開啟', scene: '', sequence: 1, timeStamp: 1700000100 }
+            ]
+          })}\n`
+        );
+        sock.end();
+      });
+      sock.on('close', () => resolve());
+      sock.on('error', reject);
+    });
+
+    expect(macroEvents).toEqual([
+      { mac: '18:CC:23:00:4A:B4', name: '每天早上五點開啟', scene: '' }
+    ]);
+    expect(receiver.getStats().eventsDecoded).toBe(1);
+  });
 });
 
 describe('parsePhilioJsonResponse', () => {

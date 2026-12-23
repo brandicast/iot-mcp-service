@@ -2,9 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   decodeDeviceSnapshot,
   decodeEventLogEntry,
+  decodeMacroEventEntry,
   decodeMeter,
   decodeSensorValue,
-  normalizeBattery
+  normalizeBattery,
+  parseJsonGetAllMetadata
 } from '../src/providers/philio/decoder.js';
 import { normalizeProductCode } from '../src/shared/validation.js';
 
@@ -254,5 +256,135 @@ describe('Philio SDK v0.39 decoder', () => {
     expect(status5102.capability).toBe('switch');
     expect(status5102.stateText).toBe('on');
     expect(status5102.meter).toBeUndefined();
+  });
+
+  it('parses jsongetall schedules, macros, and scenes including real-world firmware quirks', () => {
+    const meta = parseJsonGetAllMetadata(
+      {
+        rooms: [{ title: '客廳', targets: [{ dev: 260, ch: 0, if: 256 }] }],
+        targetNames: { '256.260.0': '外接插座' },
+        scenes: [
+          {
+            aid: 2,
+            title: '回家模式',
+            icon_name: 'home',
+            comps: [{ target: { ch: 0, dev: 260, if: 256, target_id: 0 }, value: 255 }]
+          }
+        ],
+        macros: [
+          {
+            aid: 1,
+            title: '天黑開燈',
+            enabled: 1,
+            duration: 60,
+            duration_type: 1,
+            trigger_timeout: 5000,
+            triggers: [
+              { dataunit: 0, duration: 5, field: '', op: '<', target: { ch: 12, dev: 270, if: 256 }, threshold: 50 },
+              { dataunit: 0, duration: 0, field: '', op: '==', target: { ch: 14, dev: 270, if: 256 }, threshold: 1 }
+            ],
+            scene: '回家模式'
+          }
+        ],
+        schedules: [
+          {
+            aid: 3,
+            enabled: 1,
+            start_hour: 5,
+            start_minute: 10,
+            end_hour: -1,
+            end_minute: -1,
+            repeat_type: 0,
+            title: '每天早上五點開啟',
+            weekdays: 127,
+            macro: {
+              duration: 0,
+              duration_type: 0,
+              enabled: 0,
+              trigger_timeout: 0,
+              scene: {
+                ID: 0,
+                title: '',
+                comps: [{ target: { ch: 0, dev: 260, if: 256, target_id: 0 }, value: 255 }]
+              }
+            }
+          },
+          {
+            aid: 4,
+            enabled: 0,
+            start_hour: 22,
+            start_minute: 0,
+            end_hour: 23,
+            end_minute: 30,
+            title: '夜間排程',
+            weekdays: 62,
+            macro: '天黑開燈'
+          }
+        ]
+      },
+      'home-main',
+      '18:CC:23:00:4A:B4'
+    );
+
+    expect(meta.scenes).toHaveLength(1);
+    expect(meta.routines).toHaveLength(4);
+
+    const scene = meta.routines.find((r) => r.kind === 'scene')!;
+    expect(scene.enabled).toBeNull();
+    expect(scene.actions[0]).toMatchObject({
+      targetUid: 260,
+      channelId: '0',
+      deviceId: 'philio:18CC23004AB4:260',
+      deviceAlias: '外接插座',
+      deviceRoom: '客廳',
+      value: 255,
+      actionText: 'on'
+    });
+
+    const macro = meta.routines.find((r) => r.kind === 'macro')!;
+    expect(macro.enabled).toBe(true);
+    expect(macro.triggerMode).toBe('and');
+    expect(macro.durationSec).toBe(60);
+    expect(macro.durationType).toBe('turn_off');
+    expect(macro.linkedSceneTitle).toBe('回家模式');
+    expect(macro.triggers).toHaveLength(2);
+    expect(macro.actions).toHaveLength(1);
+
+    const sched1 = meta.routines.find((r) => r.title === '每天早上五點開啟')!;
+    expect(sched1.enabled).toBe(true);
+    expect(sched1.schedule).toMatchObject({
+      startTime: '05:10',
+      endHour: null,
+      endMinute: null,
+      endTime: null,
+      weekdaysBitmask: 127,
+      weekdaysLabel: '每天'
+    });
+    expect(sched1.actions[0]?.actionText).toBe('on');
+
+    const sched2 = meta.routines.find((r) => r.title === '夜間排程')!;
+    expect(sched2.enabled).toBe(false);
+    expect(sched2.schedule).toMatchObject({
+      startTime: '22:00',
+      endTime: '23:30',
+      weekdaysLabel: '平日 (一～五)'
+    });
+    expect(sched2.linkedMacroTitle).toBe('天黑開燈');
+    expect(sched2.linkedSceneTitle).toBe('回家模式');
+    expect(sched2.actions[0]?.deviceAlias).toBe('外接插座');
+  });
+
+  it('decodes macroEventLog entries with skipDeviceUpsert=true', () => {
+    const ev = decodeMacroEventEntry({
+      gatewayMac: '18:CC:23:00:4A:B4',
+      homeId: 'home-main',
+      entry: { name: '每天早上五點開啟', scene: '開燈', sequence: 7, timeStamp: 1700000500 }
+    });
+    expect(ev.eventCode).toBe('macro_triggered');
+    expect(ev.capability).toBe('system');
+    expect(ev.skipDeviceUpsert).toBe(true);
+    expect(ev.deviceId).toBe('philio:18CC23004AB4:gateway');
+    expect(ev.channelId).toBe('macro');
+    expect(ev.summary).toContain('每天早上五點開啟');
   });
 });

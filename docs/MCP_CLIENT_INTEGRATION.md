@@ -55,11 +55,11 @@
 
 ### 2.4 角色權限模型（`readonly` < `control` < `admin`）
 
-Server 會於 `tools/list` 回傳全部 10 個 Tools，實際權限檢查在 `tools/call` 時執行：
+Server 會於 `tools/list` 回傳全部 11 個 Tools，實際權限檢查在 `tools/call` 時執行：
 
 | 角色（`role`） | 可執行範圍 |
 | :--- | :--- |
-| `readonly` | 讀取全部 `iot://*` Resources、全部唯讀查詢 Tools（`list_devices`、`get_device_state`、`query_events`、`get_alerts`、`get_energy_report`）與全部 Prompts |
+| `readonly` | 讀取全部 `iot://*` Resources、全部唯讀查詢 Tools（`list_devices`、`get_device_state`、`query_events`、`get_alerts`、`get_energy_report`、`list_routines`）與全部 Prompts |
 | `control` | 包含 `readonly` + 安全控制（`control_switch`、`set_dimmer`、`trigger_scene`、`refresh_device_state`） |
 | `admin` | 包含 `control` + `set_device_config` |
 
@@ -198,6 +198,15 @@ Server 會於 `tools/list` 回傳全部 10 個 Tools，實際權限檢查在 `to
 - **Output JSON**：`{ "deviceId": string, "result": CommandResult }`
 - **注意**：電池休眠裝置會將設定排入 Gateway 喚醒佇列，直到下次喚醒才套用（通常 `result.status` 為 `'queued'`）。
 
+#### 11. `list_routines`（最低角色：`readonly`）
+查詢 Gateway 已設定的排程（`schedule`）、自動化規則（`macro`）與情境（`scene`），並自動對應本地資料庫的裝置別名（`alias`）、房間（`room`）、觸發條件與執行動作明細。
+- **Input Schema**：
+  - `home_id?: string`
+  - `kind?: 'scene' | 'macro' | 'schedule'`
+  - `enabled?: boolean`
+  - `query?: string`（模糊搜尋名稱、摘要、關聯情境／自動化、動作或觸發裝置別名／房間）
+- **Output JSON**：`{ "count": number, "counts": { "scene": number, "macro": number, "schedule": number }, "routines": RoutineSummary[] }`
+
 ### 3.2 核心資料型別結構參考
 
 `DeviceRecord` 與 `CommandResult` 主要欄位如下（源自 `src/domain/models.ts`）：
@@ -270,6 +279,7 @@ Server 會於 `tools/list` 回傳全部 10 個 Tools，實際權限檢查在 `to
 | `iot://devices` | 所有裝置清單與最新通道狀態 | `{ "devices": DeviceRecord[] }` |
 | `iot://devices/{device_id}/state` | 單一裝置完整狀態快照（Resource Template，支援 `resources/list` 枚舉） | `{ "device": DeviceRecord }` |
 | `iot://summary/overview` | 居家即時總覽（按房間分類環境數值、所有開關 `switches`（含 `on`/`off` 狀態）與開啟中 `activeSwitches`、今日用電、警示） | `{ "homes", "deviceCount", "activeSwitches", "switches", "environmentByRoom", "energyToday", "alerts" }` |
+| `iot://routines` | 所有已設定的排程（`schedule`）、自動化規則（`macro`）與情境（`scene`）清單 | `{ "count": number, "routines": RoutineSummary[] }` |
 
 > [!WARNING]
 > **`iot://devices/{device_id}/state` 的 URL 編碼注意事項**：由於 `deviceId` 內含冒號（例如 `philio:001122334455:260`），Client 自行組裝 URI 時**必須將 `{device_id}` 做 URL Encode**（例如 Python 用 `urllib.parse.quote(device_id, safe="")`、JS 用 `encodeURIComponent(deviceId)`），送出 `iot://devices/philio%3A001122334455%3A260/state`。

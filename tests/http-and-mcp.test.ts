@@ -103,7 +103,57 @@ async function startMockPhilioGateway(): Promise<MockGatewayHandle> {
           JSON.stringify({
             rooms: [{ title: '客廳', targets: [{ dev: 260, ch: 0, if: 256 }] }],
             targetNames: { '256.260.0': '電視插座' },
-            scenes: [{ title: '回家模式' }]
+            scenes: [
+              {
+                aid: 1,
+                title: '回家模式',
+                comps: [{ target: { ch: 0, dev: 260, if: 256, target_id: 0 }, value: 255 }]
+              }
+            ],
+            macros: [
+              {
+                aid: 2,
+                title: '移動開燈',
+                enabled: 1,
+                duration: 0,
+                duration_type: 0,
+                trigger_timeout: 0,
+                triggers: [
+                  {
+                    dataunit: 0,
+                    duration: 0,
+                    op: '==',
+                    target: { ch: 14, dev: 265, if: 256 },
+                    threshold: 1
+                  }
+                ],
+                scene: '回家模式'
+              }
+            ],
+            schedules: [
+              {
+                aid: 3,
+                enabled: 1,
+                start_hour: 5,
+                start_minute: 10,
+                end_hour: -1,
+                end_minute: -1,
+                repeat_type: 0,
+                title: '每天早上五點開啟',
+                weekdays: 127,
+                macro: {
+                  duration: 0,
+                  duration_type: 0,
+                  enabled: 0,
+                  trigger_timeout: 0,
+                  scene: {
+                    ID: 0,
+                    title: '',
+                    comps: [{ target: { ch: 0, dev: 260, if: 256, target_id: 0 }, value: 255 }]
+                  }
+                }
+              }
+            ]
           })
         );
         return;
@@ -260,6 +310,45 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
     expect(devBody.devices[0]!.alias).toBe('電視插座');
     expect(devBody.devices[0]!.room).toBe('客廳');
     const deviceId = devBody.devices[0]!.deviceId;
+
+    // 1b. GET /api/routines returns scenes, macros, and schedules enriched with local alias/room
+    const routinesRes = await fetch(`${baseUrl}/api/routines`);
+    expect(routinesRes.status).toBe(200);
+    const routinesBody = (await routinesRes.json()) as {
+      counts: { total: number; scene: number; macro: number; schedule: number };
+      routines: Array<{
+        kind: string;
+        title: string;
+        enabled: boolean | null;
+        schedule?: { startTime: string; endTime: string | null; weekdaysLabel: string };
+        actions: Array<{ deviceAlias: string | null; deviceRoom: string | null; actionText: string }>;
+      }>;
+    };
+    expect(routinesBody.counts).toEqual({ total: 3, scene: 1, macro: 1, schedule: 1 });
+    const morningSched = routinesBody.routines.find((r) => r.title === '每天早上五點開啟')!;
+    expect(morningSched.kind).toBe('schedule');
+    expect(morningSched.enabled).toBe(true);
+    expect(morningSched.schedule).toMatchObject({
+      startTime: '05:10',
+      endTime: null,
+      weekdaysLabel: '每天'
+    });
+    expect(morningSched.actions[0]).toMatchObject({
+      deviceAlias: '電視插座',
+      deviceRoom: '客廳',
+      actionText: 'on'
+    });
+
+    const filteredSchedRes = await fetch(`${baseUrl}/api/routines?kind=schedule&enabled=true&q=五點`);
+    expect(filteredSchedRes.status).toBe(200);
+    const filteredSchedBody = (await filteredSchedRes.json()) as {
+      routines: Array<{ title: string }>;
+    };
+    expect(filteredSchedBody.routines).toHaveLength(1);
+    expect(filteredSchedBody.routines[0]!.title).toBe('每天早上五點開啟');
+
+    const invalidKindRes = await fetch(`${baseUrl}/api/routines?kind=invalid`);
+    expect(invalidKindRes.status).toBe(400);
 
     // 2. Write endpoints fail with 401 when locked
     const lockedCmd = await fetch(`${baseUrl}/api/devices/${encodeURIComponent(deviceId)}/command`, {
@@ -513,6 +602,76 @@ describe('End-to-End HTTP Dashboard, SSE, and Streamable HTTP MCP', () => {
       capability: 'switch',
       state: 'off'
     });
+
+    // Verify readonly MCP list_routines tool and iot://routines resource
+    const roRoutinesTool = await mcpPost('tok-ro-111', roSession, {
+      jsonrpc: '2.0',
+      id: 9,
+      method: 'tools/call',
+      params: { name: 'list_routines', arguments: { kind: 'schedule' } }
+    });
+    expect(roRoutinesTool.status).toBe(200);
+    expect((roRoutinesTool.body?.result as { isError?: boolean })?.isError).not.toBe(true);
+    const roRoutinesText = (
+      roRoutinesTool.body?.result as { content?: Array<{ text: string }> }
+    )?.content?.[0]?.text ?? '{}';
+    const roRoutinesJson = JSON.parse(roRoutinesText) as {
+      count: number;
+      routines: Array<{ title: string; actions: Array<{ deviceAlias: string | null }> }>;
+    };
+    expect(roRoutinesJson.count).toBe(1);
+    expect(roRoutinesJson.routines[0]!.title).toBe('每天早上五點開啟');
+    expect(roRoutinesJson.routines[0]!.actions[0]!.deviceAlias).toBe('電視插座');
+
+    const routinesResource = await mcpPost('tok-ro-111', roSession, {
+      jsonrpc: '2.0',
+      id: 10,
+      method: 'resources/read',
+      params: { uri: 'iot://routines' }
+    });
+    expect(routinesResource.status).toBe(200);
+    const routinesResText = (
+      routinesResource.body?.result as { contents?: Array<{ text: string }> }
+    )?.contents?.[0]?.text ?? '{}';
+    const routinesResJson = JSON.parse(routinesResText) as { count: number };
+    expect(routinesResJson.count).toBe(3);
+
+    // Push TCP macroEventLog packet -> lands in /api/events without creating a ghost device
+    await new Promise<void>((resolveTcp, rejectTcp) => {
+      const sock = net.createConnection({ host: '127.0.0.1', port: tcpPort }, () => {
+        sock.write(
+          `${JSON.stringify({
+            mac: '18:CC:23:00:17:C4',
+            macroEventLog: [
+              {
+                name: '每天早上五點開啟',
+                scene: '',
+                sequence: 99,
+                timeStamp: Math.floor(Date.now() / 1000)
+              }
+            ]
+          })}\n`
+        );
+        sock.end();
+        resolveTcp();
+      });
+      sock.on('error', rejectTcp);
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const macroEventsRes = await fetch(`${baseUrl}/api/events?event_code=macro_triggered`);
+    expect(macroEventsRes.status).toBe(200);
+    const macroEventsBody = (await macroEventsRes.json()) as {
+      events: Array<{ eventCode: string; capability: string; summary: string }>;
+    };
+    expect(macroEventsBody.events).toHaveLength(1);
+    expect(macroEventsBody.events[0]!.capability).toBe('system');
+    expect(macroEventsBody.events[0]!.summary).toContain('每天早上五點開啟');
+
+    const devsAfterMacro = (await (await fetch(`${baseUrl}/api/devices`)).json()) as {
+      devices: unknown[];
+    };
+    expect(devsAfterMacro.devices).toHaveLength(1);
 
     // Verify structured MCP tools/call info logs
     const mcpToolLogs = infoLogs.filter((l) => l.msg === 'MCP tool call');

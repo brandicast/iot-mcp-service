@@ -381,4 +381,37 @@ export function registerIotTools(
       }
     })
   );
+
+  // 11. list_routines (readonly)
+  server.registerTool(
+    'list_routines',
+    {
+      title: 'List Gateway Routines',
+      description: 'List configured gateway schedules, macros (automation rules), and scenes with resolved device aliases, rooms, triggers, and actions.',
+      inputSchema: {
+        home_id: z.string().optional(),
+        kind: z.enum(['scene', 'macro', 'schedule']).optional(),
+        enabled: z.boolean().optional(),
+        query: z.string().optional()
+      }
+    },
+    loggedTool('list_routines', async (args) => {
+      try {
+        const routines = await queryService.listRoutines({
+          homeId: args.home_id,
+          kind: args.kind,
+          enabled: args.enabled,
+          query: args.query
+        });
+        const counts = {
+          scene: routines.filter((r) => r.kind === 'scene').length,
+          macro: routines.filter((r) => r.kind === 'macro').length,
+          schedule: routines.filter((r) => r.kind === 'schedule').length
+        };
+        return jsonContent({ count: routines.length, counts, routines });
+      } catch (err) {
+        return errorContent(err instanceof Error ? err.message : String(err));
+      }
+    })
+  );
 }

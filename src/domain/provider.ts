@@ -5,6 +5,7 @@ import type {
   NormalizedDeviceSnapshot,
   NormalizedEvent,
   ProviderHealthStatus,
+  RoutineSummary,
   SceneSummary
 } from './models.js';
 
@@ -29,6 +30,7 @@ export interface IoTProvider {
   refreshDeviceState?(device: DeviceIdentity): Promise<NormalizedDeviceSnapshot | null>;
   executeCommand(command: DeviceCommand): Promise<CommandResult>;
   listScenes?(): Promise<SceneSummary[]>;
+  listRoutines?(): Promise<RoutineSummary[]>;
   getHealth(): ProviderHealthStatus;
 }
 

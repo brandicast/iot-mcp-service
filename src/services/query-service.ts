@@ -7,15 +7,25 @@ import type {
   EnergySampleRecord,
   HomeRecord,
   ProviderHealthStatus,
+  RoutineKind,
+  RoutineSummary,
   SceneSummary
 } from '../domain/models.js';
 import type { ProviderRegistry } from '../domain/provider.js';
+import { buildRoutineSummary } from '../providers/philio/decoder.js';
 import { ConflictError, NotFoundError } from '../shared/errors.js';
 import { getPeriodRangeMs, toEpochMs, type EnergyPeriod } from '../shared/time.js';
 import type { AuditFilter, AuditRepository } from '../storage/audit-repo.js';
 import type { DeviceFilter, DeviceRepository } from '../storage/device-repo.js';
 import type { EnergyRepository, EnergySummaryItem } from '../storage/energy-repo.js';
 import type { EventQueryFilter, EventRepository, StoredEventRow } from '../storage/event-repo.js';
+
+export interface RoutineFilter {
+  homeId?: string;
+  kind?: RoutineKind;
+  enabled?: boolean;
+  query?: string;
+}
 
 export interface QueryServiceDeps {
   deviceRepo: DeviceRepository;
@@ -476,6 +486,95 @@ export class QueryService {
       }
     }
     return all;
+  }
+
+  async listRoutines(filter: RoutineFilter = {}): Promise<RoutineSummary[]> {
+    const providers = filter.homeId
+      ? this.providerRegistry.getByHomeId(filter.homeId)
+      : this.providerRegistry.list();
+    const all: RoutineSummary[] = [];
+    for (const p of providers) {
+      if (p.listRoutines) {
+        const routines = await p.listRoutines();
+        all.push(...routines);
+      }
+    }
+
+    const devices = this.deviceRepo.listDevices({ homeId: filter.homeId });
+    const byDeviceId = new Map<string, DeviceRecord>();
+    const byUidKey = new Map<string, DeviceRecord>();
+    for (const d of devices) {
+      byDeviceId.set(d.deviceId, d);
+      const uidPart = d.externalId.split(':').pop();
+      if (uidPart) {
+        byUidKey.set(`${d.homeId}:${d.provider}:${uidPart}`, d);
+      }
+    }
+
+    const resolveDevice = (
+      homeId: string,
+      provider: string,
+      deviceId: string | null,
+      targetUid: number | null
+    ): DeviceRecord | undefined => {
+      if (deviceId && byDeviceId.has(deviceId)) {
+        return byDeviceId.get(deviceId);
+      }
+      if (targetUid !== null) {
+        return byUidKey.get(`${homeId}:${provider}:${targetUid}`);
+      }
+      return undefined;
+    };
+
+    const enriched = all.map((r) => {
+      const actions = r.actions.map((a) => {
+        const dev = resolveDevice(r.homeId, r.provider, a.deviceId, a.targetUid);
+        if (!dev) return a;
+        return {
+          ...a,
+          deviceId: dev.deviceId,
+          deviceAlias: dev.alias || a.deviceAlias || dev.modelName,
+          deviceRoom: dev.room || a.deviceRoom
+        };
+      });
+
+      const triggers = r.triggers?.map((t) => {
+        const dev = resolveDevice(r.homeId, r.provider, t.deviceId, t.targetUid);
+        if (!dev) return t;
+        return {
+          ...t,
+          deviceId: dev.deviceId,
+          deviceAlias: dev.alias || t.deviceAlias || dev.modelName,
+          deviceRoom: dev.room || t.deviceRoom
+        };
+      });
+
+      const base: Omit<RoutineSummary, 'summary'> = {
+        ...r,
+        actions,
+        ...(triggers ? { triggers } : {})
+      };
+      return {
+        ...base,
+        summary: buildRoutineSummary(base)
+      };
+    });
+
+    const q = filter.query?.trim().toLowerCase() ?? '';
+    return enriched.filter((r) => {
+      if (filter.kind && r.kind !== filter.kind) return false;
+      if (filter.enabled !== undefined && r.enabled !== filter.enabled) return false;
+      if (!q) return true;
+      const haystacks: Array<string | null | undefined> = [
+        r.title,
+        r.summary,
+        r.linkedSceneTitle,
+        r.linkedMacroTitle,
+        ...r.actions.flatMap((a) => [a.deviceAlias, a.deviceRoom]),
+        ...(r.triggers ?? []).flatMap((t) => [t.deviceAlias, t.deviceRoom])
+      ];
+      return haystacks.some((h) => h && h.toLowerCase().includes(q));
+    });
   }
 
   getHealth(): {

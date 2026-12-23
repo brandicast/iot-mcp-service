@@ -5,6 +5,10 @@ import type {
   NormalizedEvent,
   NormalizedMeterData,
   PowerSource,
+  RoutineAction,
+  RoutineScheduleSpec,
+  RoutineSummary,
+  RoutineTrigger,
   SceneSummary
 } from '../../domain/models.js';
 import { toEpochMs } from '../../shared/time.js';
@@ -75,10 +79,20 @@ export interface RawPhilioEventLogEntry {
   [key: string]: unknown;
 }
 
+export interface RawPhilioMacroEventEntry {
+  name?: string;
+  scene?: string;
+  sequence?: number;
+  timeStamp?: number;
+  timeStamp_ms?: number;
+  [key: string]: unknown;
+}
+
 export interface GatewayMetadata {
   roomByUid: Map<number, string>;
   targetNames: Map<string, string>;
   scenes: SceneSummary[];
+  routines: RoutineSummary[];
 }
 
 export function normalizeBattery(battery: number | undefined | null): {
@@ -217,15 +231,241 @@ export function sanitizeGatewayLabel(raw: string | undefined | null): string {
   return raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
 }
 
-export function parseJsonGetAllMetadata(raw: unknown, homeId: string): GatewayMetadata {
+const WEEKDAY_EN = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'] as const;
+const WEEKDAY_ZH = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'] as const;
+
+function pad2(n: number): string {
+  return String(Math.max(0, Math.floor(n))).padStart(2, '0');
+}
+
+function decodeActionText(value: number | null): string {
+  if (value === null) return 'execute';
+  if (value === 255) return 'on';
+  if (value === 0) return 'off';
+  if (value >= 1 && value <= 100) return `${value}%`;
+  return String(value);
+}
+
+function decodeWeekdays(bitmaskRaw: unknown): {
+  weekdaysBitmask: number;
+  weekdays: string[];
+  weekdaysLabel: string;
+} {
+  const mask =
+    typeof bitmaskRaw === 'number' && Number.isFinite(bitmaskRaw) ? bitmaskRaw & 0x7f : 0;
+  const weekdays: string[] = [];
+  const zhDays: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    if ((mask & (1 << i)) !== 0) {
+      weekdays.push(WEEKDAY_EN[i]!);
+      zhDays.push(WEEKDAY_ZH[i]!);
+    }
+  }
+  let weekdaysLabel: string;
+  if (mask === 127) weekdaysLabel = '每天';
+  else if (mask === 62) weekdaysLabel = '平日 (一～五)';
+  else if (mask === 65) weekdaysLabel = '週末 (六、日)';
+  else if (mask === 0) weekdaysLabel = '不重複';
+  else weekdaysLabel = zhDays.join('、');
+
+  return { weekdaysBitmask: mask, weekdays, weekdaysLabel };
+}
+
+function parseScheduleSpec(obj: Record<string, unknown>): RoutineScheduleSpec {
+  const startHour =
+    typeof obj.start_hour === 'number' && Number.isFinite(obj.start_hour) && obj.start_hour >= 0
+      ? Math.floor(obj.start_hour)
+      : 0;
+  const startMinute =
+    typeof obj.start_minute === 'number' &&
+    Number.isFinite(obj.start_minute) &&
+    obj.start_minute >= 0
+      ? Math.floor(obj.start_minute)
+      : 0;
+  const endHour =
+    typeof obj.end_hour === 'number' && Number.isFinite(obj.end_hour) && obj.end_hour >= 0
+      ? Math.floor(obj.end_hour)
+      : null;
+  const endMinute =
+    typeof obj.end_minute === 'number' && Number.isFinite(obj.end_minute) && obj.end_minute >= 0
+      ? Math.floor(obj.end_minute)
+      : null;
+  const endTime =
+    endHour !== null && endMinute !== null ? `${pad2(endHour)}:${pad2(endMinute)}` : null;
+
+  return {
+    startHour,
+    startMinute,
+    startTime: `${pad2(startHour)}:${pad2(startMinute)}`,
+    endHour,
+    endMinute,
+    endTime,
+    ...decodeWeekdays(obj.weekdays)
+  };
+}
+
+function parseRoutineTarget(
+  rawTarget: unknown,
+  roomByUid: Map<number, string>,
+  targetNames: Map<string, string>,
+  validMac: string | null
+): {
+  targetUid: number | null;
+  channelId: string;
+  deviceId: string | null;
+  deviceAlias: string | null;
+  deviceRoom: string | null;
+} {
+  if (!rawTarget || typeof rawTarget !== 'object') {
+    return {
+      targetUid: null,
+      channelId: '0',
+      deviceId: null,
+      deviceAlias: null,
+      deviceRoom: null
+    };
+  }
+  const t = rawTarget as Record<string, unknown>;
+  const dev = typeof t.dev === 'number' && Number.isFinite(t.dev) ? t.dev : null;
+  const ch = typeof t.ch === 'number' && Number.isFinite(t.ch) ? t.ch : 0;
+  const ifId = typeof t.if === 'number' && Number.isFinite(t.if) ? t.if : 256;
+  const channelId = String(ch);
+  const targetName =
+    dev !== null
+      ? (targetNames.get(`${ifId}.${dev}.${ch}`) ?? targetNames.get(`${ifId}.${dev}.0`) ?? null)
+      : null;
+  const room = dev !== null ? (roomByUid.get(dev) ?? null) : null;
+  const deviceId = dev !== null && validMac ? `philio:${validMac}:${dev}` : null;
+
+  return {
+    targetUid: dev,
+    channelId,
+    deviceId,
+    deviceAlias: targetName,
+    deviceRoom: room
+  };
+}
+
+function parseSceneComps(
+  rawComps: unknown,
+  roomByUid: Map<number, string>,
+  targetNames: Map<string, string>,
+  validMac: string | null
+): RoutineAction[] {
+  if (!Array.isArray(rawComps)) return [];
+  const actions: RoutineAction[] = [];
+  for (const comp of rawComps) {
+    if (!comp || typeof comp !== 'object') continue;
+    const c = comp as Record<string, unknown>;
+    const target = parseRoutineTarget(c.target, roomByUid, targetNames, validMac);
+    const value =
+      typeof c.value === 'number' && Number.isFinite(c.value) ? c.value : null;
+    actions.push({
+      ...target,
+      value,
+      actionText: decodeActionText(value)
+    });
+  }
+  return actions;
+}
+
+function parseMacroTriggers(
+  rawTriggers: unknown,
+  roomByUid: Map<number, string>,
+  targetNames: Map<string, string>,
+  validMac: string | null
+): RoutineTrigger[] {
+  if (!Array.isArray(rawTriggers)) return [];
+  const triggers: RoutineTrigger[] = [];
+  for (const trig of rawTriggers) {
+    if (!trig || typeof trig !== 'object') continue;
+    const tr = trig as Record<string, unknown>;
+    const target = parseRoutineTarget(tr.target, roomByUid, targetNames, validMac);
+    const operator = typeof tr.op === 'string' ? tr.op : '';
+    const threshold =
+      typeof tr.threshold === 'number' && Number.isFinite(tr.threshold) ? tr.threshold : null;
+    const dataUnit =
+      typeof tr.dataunit === 'number' && Number.isFinite(tr.dataunit) ? tr.dataunit : null;
+    const durationSec =
+      typeof tr.duration === 'number' && Number.isFinite(tr.duration) ? tr.duration : 0;
+    triggers.push({
+      ...target,
+      operator,
+      threshold,
+      dataUnit,
+      durationSec
+    });
+  }
+  return triggers;
+}
+
+export function buildRoutineSummary(routine: Omit<RoutineSummary, 'summary'>): string {
+  const parts: string[] = [];
+  if (routine.kind === 'schedule' && routine.schedule) {
+    const timeRange = routine.schedule.endTime
+      ? `${routine.schedule.startTime}–${routine.schedule.endTime}`
+      : routine.schedule.startTime;
+    parts.push(`${routine.schedule.weekdaysLabel} ${timeRange}`);
+  } else if (routine.kind === 'macro') {
+    const triggers = routine.triggers ?? [];
+    if (triggers.length > 0) {
+      const mode = routine.triggerMode === 'and' ? ' AND ' : routine.triggerMode === 'or' ? ' OR ' : ', ';
+      const trigText = triggers
+        .map((t) => {
+          const target = t.deviceAlias || (t.targetUid !== null ? `UID ${t.targetUid}` : 'device');
+          const cond = `${t.operator}${t.threshold !== null ? ` ${t.threshold}` : ''}`.trim();
+          return cond ? `${target} ${cond}` : target;
+        })
+        .join(mode);
+      parts.push(`When ${trigText}`);
+    }
+  } else if (routine.kind === 'scene') {
+    parts.push('Manual scene');
+  }
+
+  if (routine.actions.length > 0) {
+    const actionText = routine.actions
+      .map((a) => {
+        const target = a.deviceAlias || (a.targetUid !== null ? `UID ${a.targetUid}` : 'device');
+        const label =
+          a.actionText === 'on'
+            ? 'ON'
+            : a.actionText === 'off'
+              ? 'OFF'
+              : a.actionText;
+        return `${target} → ${label}`;
+      })
+      .join(', ');
+    parts.push(actionText);
+  } else if (routine.linkedMacroTitle) {
+    parts.push(`Macro: ${routine.linkedMacroTitle}`);
+  } else if (routine.linkedSceneTitle) {
+    parts.push(`Scene: ${routine.linkedSceneTitle}`);
+  }
+
+  if (routine.enabled === false) {
+    parts.push('[已停用]');
+  }
+
+  return parts.join(' · ') || routine.title;
+}
+
+export function parseJsonGetAllMetadata(
+  raw: unknown,
+  homeId: string,
+  gatewayMac?: string
+): GatewayMetadata {
   const roomByUid = new Map<number, string>();
   const targetNames = new Map<string, string>();
   const scenes: SceneSummary[] = [];
+  const routines: RoutineSummary[] = [];
 
   if (!raw || typeof raw !== 'object') {
-    return { roomByUid, targetNames, scenes };
+    return { roomByUid, targetNames, scenes, routines };
   }
   const data = raw as Record<string, unknown>;
+  const normalizedMac = gatewayMac ? normalizeMac(gatewayMac) : '';
+  const validMac = normalizedMac && normalizedMac !== '000000000000' ? normalizedMac : null;
 
   if (Array.isArray(data.rooms)) {
     for (const r of data.rooms) {
@@ -252,22 +492,210 @@ export function parseJsonGetAllMetadata(raw: unknown, homeId: string): GatewayMe
     }
   }
 
+  const sceneByTitle = new Map<string, RoutineSummary>();
   if (Array.isArray(data.scenes)) {
-    for (const s of data.scenes) {
+    for (let i = 0; i < data.scenes.length; i++) {
+      const s = data.scenes[i];
       if (!s || typeof s !== 'object') continue;
       const sceneObj = s as Record<string, unknown>;
       const title = typeof sceneObj.title === 'string' ? sanitizeGatewayLabel(sceneObj.title) : '';
       if (!title) continue;
+      const iconName = typeof sceneObj.icon_name === 'string' ? sceneObj.icon_name : undefined;
       scenes.push({
         homeId,
         provider: 'philio',
         title,
-        iconName: typeof sceneObj.icon_name === 'string' ? sceneObj.icon_name : undefined
+        iconName
+      });
+
+      const aid =
+        typeof sceneObj.aid === 'number' && Number.isFinite(sceneObj.aid) ? sceneObj.aid : null;
+      const actions = parseSceneComps(sceneObj.comps, roomByUid, targetNames, validMac);
+      const base: Omit<RoutineSummary, 'summary'> = {
+        id: `philio:${homeId}:scene:${aid ?? i}:${title}`,
+        homeId,
+        provider: 'philio',
+        kind: 'scene',
+        aid,
+        title,
+        enabled: null,
+        iconName,
+        actions
+      };
+      const routine: RoutineSummary = {
+        ...base,
+        summary: buildRoutineSummary(base)
+      };
+      routines.push(routine);
+      sceneByTitle.set(title, routine);
+    }
+  }
+
+  const macroByTitle = new Map<string, RoutineSummary>();
+  if (Array.isArray(data.macros)) {
+    for (let i = 0; i < data.macros.length; i++) {
+      const m = data.macros[i];
+      if (!m || typeof m !== 'object') continue;
+      const macroObj = m as Record<string, unknown>;
+      const title = typeof macroObj.title === 'string' ? sanitizeGatewayLabel(macroObj.title) : '';
+      if (!title) continue;
+      const aid =
+        typeof macroObj.aid === 'number' && Number.isFinite(macroObj.aid) ? macroObj.aid : null;
+      const iconName = typeof macroObj.icon_name === 'string' ? macroObj.icon_name : undefined;
+      const triggers = parseMacroTriggers(macroObj.triggers, roomByUid, targetNames, validMac);
+      const triggerTimeoutMs =
+        typeof macroObj.trigger_timeout === 'number' && Number.isFinite(macroObj.trigger_timeout)
+          ? macroObj.trigger_timeout
+          : 0;
+      const triggerMode: 'and' | 'or' | null =
+        triggers.length > 1 ? (triggerTimeoutMs > 0 ? 'and' : 'or') : null;
+      const durationSec =
+        typeof macroObj.duration === 'number' && Number.isFinite(macroObj.duration)
+          ? macroObj.duration
+          : 0;
+      const durationType =
+        macroObj.duration_type === 1
+          ? 'turn_off'
+          : macroObj.duration_type === 0
+            ? 'restore_previous'
+            : null;
+
+      let linkedSceneTitle: string | null = null;
+      let actions: RoutineAction[] = [];
+      if (typeof macroObj.scene === 'string') {
+        const refTitle = sanitizeGatewayLabel(macroObj.scene);
+        if (refTitle) {
+          linkedSceneTitle = refTitle;
+          actions = sceneByTitle.get(refTitle)?.actions.map((a) => ({ ...a })) ?? [];
+        }
+      } else if (macroObj.scene && typeof macroObj.scene === 'object') {
+        const sceneObj = macroObj.scene as Record<string, unknown>;
+        const inlineTitle =
+          typeof sceneObj.title === 'string' ? sanitizeGatewayLabel(sceneObj.title) : '';
+        if (inlineTitle) linkedSceneTitle = inlineTitle;
+        actions = parseSceneComps(sceneObj.comps, roomByUid, targetNames, validMac);
+      }
+
+      const base: Omit<RoutineSummary, 'summary'> = {
+        id: `philio:${homeId}:macro:${aid ?? i}:${title}`,
+        homeId,
+        provider: 'philio',
+        kind: 'macro',
+        aid,
+        title,
+        enabled: Boolean(macroObj.enabled),
+        iconName,
+        triggerMode,
+        triggerTimeoutMs,
+        durationSec,
+        durationType,
+        triggers,
+        linkedSceneTitle,
+        actions
+      };
+      const routine: RoutineSummary = {
+        ...base,
+        summary: buildRoutineSummary(base)
+      };
+      routines.push(routine);
+      macroByTitle.set(title, routine);
+    }
+  }
+
+  if (Array.isArray(data.schedules)) {
+    for (let i = 0; i < data.schedules.length; i++) {
+      const s = data.schedules[i];
+      if (!s || typeof s !== 'object') continue;
+      const schedObj = s as Record<string, unknown>;
+      const title = typeof schedObj.title === 'string' ? sanitizeGatewayLabel(schedObj.title) : '';
+      if (!title) continue;
+      const aid =
+        typeof schedObj.aid === 'number' && Number.isFinite(schedObj.aid) ? schedObj.aid : null;
+      const iconName = typeof schedObj.icon_name === 'string' ? schedObj.icon_name : undefined;
+      const schedule = parseScheduleSpec(schedObj);
+
+      let linkedMacroTitle: string | null = null;
+      let linkedSceneTitle: string | null = null;
+      let triggers: RoutineTrigger[] | undefined;
+      let triggerMode: 'and' | 'or' | null = null;
+      let triggerTimeoutMs: number | null = null;
+      let durationSec: number | null = null;
+      let durationType: 'restore_previous' | 'turn_off' | null = null;
+      let actions: RoutineAction[] = [];
+
+      if (typeof schedObj.macro === 'string') {
+        const refTitle = sanitizeGatewayLabel(schedObj.macro);
+        if (refTitle) {
+          linkedMacroTitle = refTitle;
+          const refMacro = macroByTitle.get(refTitle);
+          if (refMacro) {
+            actions = refMacro.actions.map((a) => ({ ...a }));
+            triggers = refMacro.triggers?.map((t) => ({ ...t }));
+            triggerMode = refMacro.triggerMode ?? null;
+            triggerTimeoutMs = refMacro.triggerTimeoutMs ?? null;
+            durationSec = refMacro.durationSec ?? null;
+            durationType = refMacro.durationType ?? null;
+            linkedSceneTitle = refMacro.linkedSceneTitle ?? null;
+          }
+        }
+      } else if (schedObj.macro && typeof schedObj.macro === 'object') {
+        const macroObj = schedObj.macro as Record<string, unknown>;
+        if (typeof macroObj.duration === 'number' && Number.isFinite(macroObj.duration)) {
+          durationSec = macroObj.duration;
+        }
+        if (macroObj.duration_type === 1) durationType = 'turn_off';
+        else if (macroObj.duration_type === 0) durationType = 'restore_previous';
+
+        if (typeof macroObj.trigger_timeout === 'number' && Number.isFinite(macroObj.trigger_timeout)) {
+          triggerTimeoutMs = macroObj.trigger_timeout;
+        }
+        if (Array.isArray(macroObj.triggers) && macroObj.triggers.length > 0) {
+          triggers = parseMacroTriggers(macroObj.triggers, roomByUid, targetNames, validMac);
+          triggerMode =
+            triggers.length > 1 ? ((triggerTimeoutMs ?? 0) > 0 ? 'and' : 'or') : null;
+        }
+        if (typeof macroObj.scene === 'string') {
+          const refSceneTitle = sanitizeGatewayLabel(macroObj.scene);
+          if (refSceneTitle) {
+            linkedSceneTitle = refSceneTitle;
+            actions = sceneByTitle.get(refSceneTitle)?.actions.map((a) => ({ ...a })) ?? [];
+          }
+        } else if (macroObj.scene && typeof macroObj.scene === 'object') {
+          const sceneObj = macroObj.scene as Record<string, unknown>;
+          const inlineTitle =
+            typeof sceneObj.title === 'string' ? sanitizeGatewayLabel(sceneObj.title) : '';
+          if (inlineTitle) linkedSceneTitle = inlineTitle;
+          actions = parseSceneComps(sceneObj.comps, roomByUid, targetNames, validMac);
+        }
+      }
+
+      const base: Omit<RoutineSummary, 'summary'> = {
+        id: `philio:${homeId}:schedule:${aid ?? i}:${title}`,
+        homeId,
+        provider: 'philio',
+        kind: 'schedule',
+        aid,
+        title,
+        enabled: Boolean(schedObj.enabled),
+        iconName,
+        triggerMode,
+        triggerTimeoutMs,
+        durationSec,
+        durationType,
+        ...(triggers ? { triggers } : {}),
+        schedule,
+        linkedMacroTitle,
+        linkedSceneTitle,
+        actions
+      };
+      routines.push({
+        ...base,
+        summary: buildRoutineSummary(base)
       });
     }
   }
 
-  return { roomByUid, targetNames, scenes };
+  return { roomByUid, targetNames, scenes, routines };
 }
 
 export function decodeDeviceSnapshot(params: {
@@ -607,5 +1035,45 @@ export function decodeEventLogEntry(params: {
     rawJson: JSON.stringify({ ...entry, _mac: mac, _productCodeHex: productCode }),
     occurredAt,
     receivedAt
+  };
+}
+
+export function decodeMacroEventEntry(params: {
+  gatewayMac: string;
+  homeId: string;
+  entry: RawPhilioMacroEventEntry;
+  receivedAtMs?: number;
+}): NormalizedEvent {
+  const receivedAt = params.receivedAtMs ?? Date.now();
+  const mac = normalizeMac(params.gatewayMac);
+  const entry = params.entry;
+  const seq = typeof entry.sequence === 'number' ? entry.sequence : 0;
+  let occurredAt = toEpochMs(entry.timeStamp, receivedAt);
+  if (typeof entry.timeStamp_ms === 'number' && entry.timeStamp_ms >= 0 && entry.timeStamp_ms < 1000) {
+    occurredAt += entry.timeStamp_ms;
+  }
+
+  const name = typeof entry.name === 'string' ? sanitizeGatewayLabel(entry.name) : '';
+  const scene = typeof entry.scene === 'string' ? sanitizeGatewayLabel(entry.scene) : '';
+  const summary = `Routine triggered: ${name || 'Unnamed'}${scene ? ` (scene: ${scene})` : ''}`;
+  const eventUid = `philio:${mac}:macro:${seq}:${entry.timeStamp ?? occurredAt}:${name || 'unknown'}`;
+
+  return {
+    eventUid,
+    deviceId: `philio:${mac}:gateway`,
+    homeId: params.homeId,
+    provider: 'philio',
+    externalId: `${mac}:gateway`,
+    channelId: 'macro',
+    eventCode: 'macro_triggered',
+    capability: 'system',
+    summary,
+    numericValue: null,
+    unit: null,
+    stateText: name || 'triggered',
+    rawJson: JSON.stringify({ ...entry, _mac: mac, _type: 'macroEventLog' }),
+    occurredAt,
+    receivedAt,
+    skipDeviceUpsert: true
   };
 }

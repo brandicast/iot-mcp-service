@@ -1,6 +1,6 @@
 import net from 'node:net';
 import type { Logger } from '../../shared/logger.js';
-import type { RawPhilioEventLogEntry } from './decoder.js';
+import type { RawPhilioEventLogEntry, RawPhilioMacroEventEntry } from './decoder.js';
 
 export interface PhilioTcpPacket {
   mac: string;
@@ -27,6 +27,7 @@ export interface PhilioTcpReceiverOptions {
   maxBufferBytes: number;
   logger: Logger;
   onEvent: (mac: string, entry: RawPhilioEventLogEntry, receivedAtMs: number) => void;
+  onMacroEvent?: (mac: string, entry: RawPhilioMacroEventEntry, receivedAtMs: number) => void;
 }
 
 /**
@@ -180,6 +181,7 @@ export class PhilioTcpReceiver {
       const parsed = JSON.parse(line) as {
         mac?: string;
         eventLog?: RawPhilioEventLogEntry[];
+        macroEventLog?: RawPhilioMacroEventEntry[];
       };
 
       const now = Date.now();
@@ -189,17 +191,25 @@ export class PhilioTcpReceiver {
 
       const mac = typeof parsed.mac === 'string' ? parsed.mac : '000000000000';
       const eventLog = Array.isArray(parsed.eventLog) ? parsed.eventLog : [];
+      const macroEventLog = Array.isArray(parsed.macroEventLog) ? parsed.macroEventLog : [];
 
       this.options.logger.debug('Philio TCP packet received', {
         remoteIp,
         mac,
-        eventCount: eventLog.length
+        eventCount: eventLog.length,
+        ...(macroEventLog.length > 0 ? { macroEventCount: macroEventLog.length } : {})
       });
 
       for (const entry of eventLog) {
         if (!entry || typeof entry !== 'object') continue;
         this.eventsDecoded++;
         this.options.onEvent(mac, entry, now);
+      }
+
+      for (const entry of macroEventLog) {
+        if (!entry || typeof entry !== 'object') continue;
+        this.eventsDecoded++;
+        this.options.onMacroEvent?.(mac, entry, now);
       }
     } catch (err) {
       this.parseErrors++;

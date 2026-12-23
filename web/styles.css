@@ -822,3 +822,77 @@ body {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   color: var(--ice-blue);
 }
+
+/* Routines / Schedules Tab */
+.routines-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 14px;
+}
+
+@media (min-width: 768px) {
+  .routines-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.routine-card {
+  background: linear-gradient(180deg, rgba(29, 61, 94, 0.52) 0%, rgba(22, 47, 74, 0.94) 100%);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 15px;
+  box-shadow: 0 6px 20px rgba(7, 17, 29, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 0.2s ease, opacity 0.2s ease;
+}
+
+.routine-card:hover {
+  border-color: rgba(184, 208, 237, 0.45);
+}
+
+.routine-card.is-disabled {
+  opacity: 0.72;
+  border-style: dashed;
+}
+
+.routine-section {
+  background: rgba(15, 34, 54, 0.55);
+  border: 1px solid rgba(123, 144, 152, 0.24);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.routine-section-title {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--gold-soft);
+  letter-spacing: 0.03em;
+  margin-bottom: 6px;
+}
+
+.routine-time {
+  font-size: 1.25rem;
+  font-weight: 700;
+  color: var(--ice-blue);
+  letter-spacing: 0.02em;
+}
+
+.routine-action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.routine-action-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(29, 61, 94, 0.32);
+  border: 1px solid rgba(123, 144, 152, 0.2);
+  font-size: 0.85rem;
+}

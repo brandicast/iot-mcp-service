@@ -117,6 +117,7 @@ export interface NormalizedEvent {
   rawJson: string;
   occurredAt: number;
   receivedAt: number;
+  skipDeviceUpsert?: boolean;
 }
 
 export type DeviceCommand =
@@ -232,6 +233,63 @@ export interface SceneSummary {
   provider: string;
   title: string;
   iconName?: string;
+}
+
+export type RoutineKind = 'scene' | 'macro' | 'schedule';
+
+export interface RoutineAction {
+  targetUid: number | null;
+  channelId: string;
+  deviceId: string | null;
+  deviceAlias: string | null;
+  deviceRoom: string | null;
+  value: number | null;
+  actionText: string;
+}
+
+export interface RoutineTrigger {
+  targetUid: number | null;
+  channelId: string;
+  deviceId: string | null;
+  deviceAlias: string | null;
+  deviceRoom: string | null;
+  operator: string;
+  threshold: number | null;
+  dataUnit: number | null;
+  durationSec: number;
+}
+
+export interface RoutineScheduleSpec {
+  startHour: number;
+  startMinute: number;
+  startTime: string;
+  endHour: number | null;
+  endMinute: number | null;
+  endTime: string | null;
+  weekdaysBitmask: number;
+  weekdays: string[];
+  weekdaysLabel: string;
+}
+
+export interface RoutineSummary {
+  id: string;
+  homeId: string;
+  provider: string;
+  kind: RoutineKind;
+  aid: number | null;
+  title: string;
+  enabled: boolean | null;
+  iconName?: string;
+  triggerMode?: 'and' | 'or' | null;
+  triggerTimeoutMs?: number | null;
+  durationSec?: number | null;
+  durationType?: 'restore_previous' | 'turn_off' | null;
+  triggers?: RoutineTrigger[];
+  schedule?: RoutineScheduleSpec;
+  linkedMacroTitle?: string | null;
+  linkedSceneTitle?: string | null;
+  actions: RoutineAction[];
+  summary: string;
 }
 
 export interface DeviceRecord {

@@ -4,12 +4,15 @@ const state = {
   devices: [],
   alerts: [],
   scenes: [],
+  routines: [],
   events: [],
   auditLogs: [],
   health: null,
   selectedHomeId: '',
   selectedRoom: '',
   searchQuery: '',
+  selectedRoutineKind: '',
+  routineSearchQuery: '',
   activeTab: 'overview',
   seriesHours: 24,
   pricePerKwh: 4.0,
@@ -36,6 +39,10 @@ const els = {
   energyChart: document.getElementById('energyChart'),
   energyTableBody: document.getElementById('energyTableBody'),
   priceInput: document.getElementById('priceInput'),
+  routineKindChips: document.getElementById('routineKindChips'),
+  routineSearch: document.getElementById('routineSearch'),
+  refreshRoutinesBtn: document.getElementById('refreshRoutinesBtn'),
+  routinesGrid: document.getElementById('routinesGrid'),
   eventsTableBody: document.getElementById('eventsTableBody'),
   eventDeviceFilter: document.getElementById('eventDeviceFilter'),
   eventCapFilter: document.getElementById('eventCapFilter'),
@@ -209,6 +216,8 @@ async function refreshActiveView() {
         loadOverviewData({ skipManageTable: true }),
         loadEnergyTab()
       ]);
+    } else if (state.activeTab === 'routines') {
+      await loadRoutinesTab();
     } else if (state.activeTab === 'events') {
       await loadEventsTab();
     } else if (state.activeTab === 'gateway') {
@@ -550,6 +559,164 @@ function renderEnergyChart(series, isAllDevices = false) {
   `;
 }
 
+async function loadRoutinesTab() {
+  const params = new URLSearchParams();
+  if (state.selectedHomeId) params.set('home_id', state.selectedHomeId);
+  const qs = params.toString();
+  const res = await apiJson(`/api/routines${qs ? `?${qs}` : ''}`);
+  state.routines = res.routines || [];
+  renderRoutineKindChips();
+  renderRoutinesGrid();
+}
+
+function renderRoutineKindChips() {
+  const total = state.routines.length;
+  const countByKind = {
+    schedule: state.routines.filter((r) => r.kind === 'schedule').length,
+    macro: state.routines.filter((r) => r.kind === 'macro').length,
+    scene: state.routines.filter((r) => r.kind === 'scene').length
+  };
+  const items = [
+    { kind: '', label: `全部 (${total})` },
+    { kind: 'schedule', label: `排程 (${countByKind.schedule})` },
+    { kind: 'macro', label: `自動化 (${countByKind.macro})` },
+    { kind: 'scene', label: `情境 (${countByKind.scene})` }
+  ];
+  els.routineKindChips.innerHTML = items
+    .map(
+      (item) =>
+        `<button class="chip ${state.selectedRoutineKind === item.kind ? 'active' : ''}" data-routine-kind="${escapeHtml(item.kind)}">${escapeHtml(item.label)}</button>`
+    )
+    .join('');
+}
+
+function renderRoutinesGrid() {
+  const q = state.routineSearchQuery.trim().toLowerCase();
+  const filtered = state.routines.filter((r) => {
+    if (state.selectedRoutineKind && r.kind !== state.selectedRoutineKind) return false;
+    if (!q) return true;
+    const haystacks = [
+      r.title,
+      r.summary,
+      r.linkedSceneTitle,
+      r.linkedMacroTitle,
+      ...(r.actions || []).flatMap((a) => [a.deviceAlias, a.deviceRoom, a.targetUid !== null ? `uid ${a.targetUid}` : '']),
+      ...(r.triggers || []).flatMap((t) => [t.deviceAlias, t.deviceRoom])
+    ];
+    return haystacks.some((h) => h && String(h).toLowerCase().includes(q));
+  });
+
+  if (filtered.length === 0) {
+    els.routinesGrid.innerHTML = '<div class="card">目前沒有符合條件的排程、自動化規則或情境。</div>';
+    return;
+  }
+
+  const kindLabelMap = {
+    schedule: '排程 Schedule',
+    macro: '自動化 Macro',
+    scene: '情境 Scene'
+  };
+
+  els.routinesGrid.innerHTML = filtered
+    .map((r) => {
+      const kindLabel = kindLabelMap[r.kind] || r.kind;
+      const statusBadge =
+        r.kind === 'scene'
+          ? '<span class="badge">手動觸發</span>'
+          : r.enabled
+            ? '<span class="badge ok">啟用中</span>'
+            : '<span class="badge">已停用</span>';
+
+      const scheduleHtml = r.schedule
+        ? `<div class="routine-section">
+            <div class="routine-section-title">執行時間</div>
+            <div class="routine-time">${escapeHtml(r.schedule.endTime ? `${r.schedule.startTime} – ${r.schedule.endTime}` : r.schedule.startTime)}</div>
+            <div class="device-meta">${escapeHtml(r.schedule.weekdaysLabel)}</div>
+          </div>`
+        : '';
+
+      const triggersHtml =
+        r.triggers && r.triggers.length
+          ? `<div class="routine-section">
+              <div class="routine-section-title">觸發條件${r.triggerMode ? ` (${escapeHtml(r.triggerMode.toUpperCase())})` : ''}</div>
+              <div class="routine-action-list">
+                ${r.triggers
+                  .map((t) => {
+                    const targetName = t.deviceAlias || (t.targetUid !== null ? `UID ${t.targetUid}` : '裝置');
+                    const roomText = t.deviceRoom ? ` · ${escapeHtml(t.deviceRoom)}` : '';
+                    const cond = `${t.operator || ''}${t.threshold !== null ? ` ${t.threshold}` : ''}`.trim();
+                    const dur = t.durationSec > 0 ? ` · 延遲 ${t.durationSec}s` : '';
+                    return `<div class="routine-action-item">
+                      <div><strong>${escapeHtml(targetName)}</strong><span class="device-meta">${roomText}</span></div>
+                      <span class="badge">${escapeHtml(cond || '觸發')}${escapeHtml(dur)}</span>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>`
+          : '';
+
+      const actionsList = r.actions || [];
+      const actionsHtml = actionsList.length
+        ? `<div class="routine-section">
+            <div class="routine-section-title">執行動作</div>
+            <div class="routine-action-list">
+              ${actionsList
+                .map((a) => {
+                  const targetName = a.deviceAlias || (a.targetUid !== null ? `UID ${a.targetUid}` : '裝置');
+                  const roomText = a.deviceRoom ? ` · ${escapeHtml(a.deviceRoom)}` : '';
+                  const isOn = a.actionText === 'on';
+                  const isOff = a.actionText === 'off';
+                  const actionPill = isOn
+                    ? '<span class="status-pill is-on"><span class="dot"></span>開啟 (ON)</span>'
+                    : isOff
+                      ? '<span class="status-pill is-off"><span class="dot"></span>關閉 (OFF)</span>'
+                      : `<span class="badge">${escapeHtml(a.actionText)}</span>`;
+                  return `<div class="routine-action-item">
+                    <div>
+                      <strong>${escapeHtml(targetName)}</strong>
+                      <div class="device-meta">CH${escapeHtml(a.channelId)}${roomText}</div>
+                    </div>
+                    ${actionPill}
+                  </div>`;
+                })
+                .join('')}
+            </div>
+          </div>`
+        : r.linkedMacroTitle
+          ? `<div class="routine-section"><div class="routine-section-title">關聯自動化</div><div class="device-meta">${escapeHtml(r.linkedMacroTitle)}</div></div>`
+          : r.linkedSceneTitle
+            ? `<div class="routine-section"><div class="routine-section-title">關聯情境</div><div class="device-meta">${escapeHtml(r.linkedSceneTitle)}</div></div>`
+            : '';
+
+      const footerHtml =
+        r.kind === 'scene'
+          ? `<div class="device-actions">
+              <span class="device-meta">${escapeHtml(r.provider)}</span>
+              <button class="btn btn-sm btn-primary" data-scene-run="${escapeHtml(r.title)}" type="button">🎬 執行情境</button>
+            </div>`
+          : `<div class="device-actions">
+              <span class="device-meta">${escapeHtml(r.provider)}${r.aid !== null ? ` · ID ${escapeHtml(String(r.aid))}` : ''}</span>
+              <span class="device-meta">唯讀檢視</span>
+            </div>`;
+
+      return `<article class="routine-card ${r.enabled === false ? 'is-disabled' : ''}">
+        <div class="device-head">
+          <div>
+            <div class="device-title">${escapeHtml(r.title)}</div>
+            <div class="device-meta">${escapeHtml(kindLabel)}</div>
+          </div>
+          ${statusBadge}
+        </div>
+        ${scheduleHtml}
+        ${triggersHtml}
+        ${actionsHtml}
+        ${footerHtml}
+      </article>`;
+    })
+    .join('');
+}
+
 async function loadEventsTab() {
   const params = new URLSearchParams({ limit: '100' });
   if (state.selectedHomeId) params.set('home_id', state.selectedHomeId);
@@ -750,6 +917,7 @@ document.querySelectorAll('.tab').forEach((btn) => {
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${tab}`));
     if (tab === 'overview') void loadOverviewData();
     if (tab === 'energy') void loadEnergyTab();
+    if (tab === 'routines') void loadRoutinesTab();
     if (tab === 'events') void loadEventsTab();
     if (tab === 'gateway') void loadGatewayTab();
   });
@@ -766,7 +934,7 @@ document.querySelectorAll('[data-subtab]').forEach((btn) => {
 
 els.homeSelect.addEventListener('change', () => {
   state.selectedHomeId = els.homeSelect.value;
-  void loadOverviewData();
+  void refreshActiveView();
 });
 
 els.deviceSearch.addEventListener('input', () => {
@@ -880,6 +1048,34 @@ els.scenesBar.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-scene]');
   if (!btn) return;
   const sceneTitle = btn.dataset.scene;
+  void ensureUnlockedOrPrompt(async () => {
+    await apiJson('/api/scenes/trigger', {
+      method: 'POST',
+      body: JSON.stringify({ homeId: state.selectedHomeId || undefined, sceneTitle })
+    });
+    showToast(`已執行情境「${sceneTitle}」`);
+  }).catch((err) => showToast(err.message));
+});
+
+els.routineKindChips.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-routine-kind]');
+  if (!btn) return;
+  state.selectedRoutineKind = btn.dataset.routineKind || '';
+  renderRoutineKindChips();
+  renderRoutinesGrid();
+});
+
+els.routineSearch.addEventListener('input', () => {
+  state.routineSearchQuery = els.routineSearch.value;
+  renderRoutinesGrid();
+});
+
+els.refreshRoutinesBtn.addEventListener('click', () => void loadRoutinesTab());
+
+els.routinesGrid.addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-scene-run]');
+  if (!btn) return;
+  const sceneTitle = btn.dataset.sceneRun;
   void ensureUnlockedOrPrompt(async () => {
     await apiJson('/api/scenes/trigger', {
       method: 'POST',
