@@ -166,6 +166,7 @@ docker-compose up -d --build
 - [系統需求與架構規格書（docs/SPEC.md）](./docs/SPEC.md)
 - [MCP Client 整合指南（docs/MCP_CLIENT_INTEGRATION.md）](./docs/MCP_CLIENT_INTEGRATION.md)
 - [Philio PSC03 Gateway / PAN03 電表異常技術報告（docs/PHILIO_PAN03_METER_ISSUE_REPORT.md）](./docs/PHILIO_PAN03_METER_ISSUE_REPORT.md)
+- [待辦事項與後續評估（TODO.md）](./TODO.md)
 
 ---
 
