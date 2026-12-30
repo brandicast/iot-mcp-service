@@ -387,4 +387,48 @@ describe('Philio SDK v0.39 decoder', () => {
     expect(ev.channelId).toBe('macro');
     expect(ev.summary).toContain('每天早上五點開啟');
   });
+
+  it('preserves channel lastbeattime_utc when lasttampertime_utc is 0 instead of falling back to nowMs', () => {
+    const nowMs = 1798620199536;
+    const snap = decodeDeviceSnapshot({
+      gatewayMac: '18:CC:23:00:4A:B4',
+      homeId: 'home-main',
+      nowMs,
+      onlineStatus: 'offline',
+      rawDevice: {
+        uid: 260,
+        code: '01010128',
+        battery: 255,
+        lasttampertime_utc: 0,
+        channel: [
+          {
+            chid: 0,
+            functype: 22,
+            ctrltype: 23,
+            basicvalue: 255,
+            lastbeattime_utc: 1798609032,
+            meter: { watt: 400, voltage: 11770, current: 300, pf: 99, kwh: 31 }
+          }
+        ]
+      }
+    });
+    expect(snap.lastSeenAt).toBe(1798609032000);
+    expect(snap.channels[0]!.lastReportAt).toBe(1798609032000);
+    expect(snap.channels[0]!.meter).toBeUndefined();
+
+    const fallbackSnap = decodeDeviceSnapshot({
+      gatewayMac: '18:CC:23:00:4A:B4',
+      homeId: 'home-main',
+      nowMs,
+      rawDevice: {
+        uid: 260,
+        code: '01010128',
+        battery: 255,
+        lasttampertime_utc: 0,
+        channel: [{ chid: 0, functype: 22, ctrltype: 23, basicvalue: 255 }]
+      }
+    });
+    expect(fallbackSnap.lastSeenAt).toBe(nowMs);
+    expect(fallbackSnap.channels[0]!.lastReportAt).toBe(nowMs);
+  });
 });

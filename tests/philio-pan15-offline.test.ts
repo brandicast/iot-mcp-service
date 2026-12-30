@@ -376,10 +376,24 @@ describe('Philio PAN15 plug-in offline detection & recovery', () => {
     // Option A: preserve last known switch state (255), NEVER fake off
     expect(dev!.channels[0]!.basicValue).toBe(255);
     expect(dev!.channels[0]!.stateText).toBe('on');
+    // Preserve true last report timestamp instead of overwriting with probe/startup time
+    const expectedLastBeatMs = (nowSec - 9_000) * 1000;
+    expect(dev!.lastSeenAt).toBe(expectedLastBeatMs);
 
     const meta = JSON.parse(dev!.rawMetaJson) as Record<string, unknown>;
     expect(meta.isFailNode).toBe(true);
     expect(meta.reportIntervalSec).toBe(3600);
+
+    // Subsequent offline reprobe and manual refresh must NEVER advance lastSeenAt
+    await h.provider.checkPlugInLiveness(Date.now() + 1_000_000);
+    await h.provider.refreshDeviceState({
+      deviceId,
+      homeId: 'home-main',
+      provider: 'philio',
+      externalId: '18CC23004AB4:260',
+      powerSource: 'ac'
+    });
+    expect(h.deviceRepo.getDeviceById(deviceId)!.lastSeenAt).toBe(expectedLastBeatMs);
 
     // Must NOT ingest stale meter data when offline
     expect(h.energyRepo.getCounter(deviceId, '0')).toBeNull();
@@ -427,11 +441,12 @@ describe('Philio PAN15 plug-in offline detection & recovery', () => {
     let dev = h.deviceRepo.getDeviceById(deviceId)!;
     expect(dev.onlineStatus).toBe('offline');
     expect(dev.channels[0]!.basicValue).toBe(255);
+    expect(dev.lastSeenAt).toBe(nowSec * 1000);
     expect(h.queryService.getEnergyReport({ period: 'today' }).totalLiveWatt).toBe(0);
     expect(h.queryService.getEnergyReport({ period: 'today' }).items[0]!.latestWatt).toBeNull();
     expect(h.queryService.getOverviewSummary().activeSwitches).toHaveLength(0);
 
-    // 2. Manual refreshDeviceState while unplugged keeps offline
+    // 2. Manual refreshDeviceState while unplugged keeps offline and preserves lastSeenAt
     const refreshed = await h.provider.refreshDeviceState({
       deviceId,
       homeId: 'home-main',
@@ -441,6 +456,7 @@ describe('Philio PAN15 plug-in offline detection & recovery', () => {
     });
     expect(refreshed?.onlineStatus).toBe('offline');
     expect(h.deviceRepo.getDeviceById(deviceId)!.onlineStatus).toBe('offline');
+    expect(h.deviceRepo.getDeviceById(deviceId)!.lastSeenAt).toBe(nowSec * 1000);
 
     // 3. Replayed historical catch-up event (occurredAt <= lastSeenAt) must NOT flip back online
     gw.setHistoricalEvents([
@@ -501,5 +517,48 @@ describe('Philio PAN15 plug-in offline detection & recovery', () => {
     expect(JSON.parse(dev.rawMetaJson).isFailNode).toBe(false);
     expect(h.queryService.getEnergyReport({ period: 'today' }).totalLiveWatt).toBe(62);
     expect(h.queryService.getAlerts().some((a) => a.type === 'fail_node' && a.deviceId === deviceId)).toBe(false);
+  });
+
+  it('self-heals polluted last_seen_at in SQLite when syncing an offline PAN15 snapshot', async () => {
+    const nowMs = Date.now();
+    const trueLastBeatSec = Math.floor(nowMs / 1000) - 10_800; // 3 hours ago
+    const pollutedLastSeenMs = nowMs - 60_000; // artificially inflated 1 min ago
+
+    const gw = await startMockPan15Gateway({
+      failNode: 1,
+      lastBeatUtc: trueLastBeatSec,
+      wattRaw: 400,
+      kwhRaw: 31,
+      basicValue: 255
+    });
+    cleanups.push(() => gw.close());
+
+    const h = createTestHarness(gw.port);
+    cleanups.push(() => h.provider.dispose());
+    cleanups.push(async () => h.db.close());
+
+    const deviceId = 'philio:18CC23004AB4:260';
+    h.deviceRepo.upsertDeviceSnapshot({
+      deviceId,
+      homeId: 'home-main',
+      provider: 'philio',
+      externalId: '18CC23004AB4:260',
+      productCode: '01010128',
+      modelName: 'Philio PAN15 Smart Energy Plug-in Switch',
+      powerSource: 'ac',
+      batteryLevel: null,
+      lowBattery: false,
+      onlineStatus: 'offline',
+      lastSeenAt: pollutedLastSeenMs,
+      rawMetaJson: JSON.stringify({ isFailNode: true }),
+      channels: []
+    });
+    expect(h.deviceRepo.getDeviceById(deviceId)!.lastSeenAt).toBe(pollutedLastSeenMs);
+
+    await h.provider.start();
+
+    const healed = h.deviceRepo.getDeviceById(deviceId)!;
+    expect(healed.onlineStatus).toBe('offline');
+    expect(healed.lastSeenAt).toBe(trueLastBeatSec * 1000);
   });
 });

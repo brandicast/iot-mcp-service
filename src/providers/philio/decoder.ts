@@ -769,15 +769,16 @@ export function decodeDeviceSnapshot(params: {
 
   let latestReportAt = toEpochMs(
     params.rawDevice.lasttampertime_utc ?? params.rawDevice.lasttampertime,
-    now
+    0
   );
 
   const channels: NormalizedChannelSnapshot[] = usableChannels.map((ch) => {
     const capability = functionTypeToCapability(ch.functype ?? 0, ch.ctrltype ?? 0);
     const decodedMeter = decodeMeter(ch.meter);
     const meter = onlineStatus === 'offline' ? undefined : decodedMeter;
-    const reportAt = toEpochMs(ch.lastbeattime_utc ?? ch.lastbeattime, latestReportAt);
-    if (reportAt > latestReportAt) latestReportAt = reportAt;
+    const rawBeatAt = toEpochMs(ch.lastbeattime_utc ?? ch.lastbeattime, 0);
+    const reportAt = rawBeatAt > 0 ? rawBeatAt : latestReportAt > 0 ? latestReportAt : now;
+    if (rawBeatAt > latestReportAt) latestReportAt = rawBeatAt;
 
     let stateText = '';
     let numericValue: number | null = null;
@@ -861,6 +862,8 @@ export function decodeDeviceSnapshot(params: {
     ...(params.extraMeta ?? {})
   };
 
+  const effectiveLastSeenAt = latestReportAt > 0 ? latestReportAt : now;
+
   return {
     deviceId,
     homeId: params.homeId,
@@ -874,7 +877,7 @@ export function decodeDeviceSnapshot(params: {
     batteryLevel: bat.batteryLevel,
     lowBattery: bat.lowBattery,
     onlineStatus,
-    lastSeenAt: latestReportAt,
+    lastSeenAt: effectiveLastSeenAt,
     rawMetaJson: JSON.stringify(rawMeta),
     channels
   };

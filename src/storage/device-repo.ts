@@ -166,7 +166,10 @@ export class DeviceRepository {
             battery_level = COALESCE(excluded.battery_level, devices.battery_level),
             low_battery = excluded.low_battery,
             online_status = excluded.online_status,
-            last_seen_at = MAX(COALESCE(devices.last_seen_at, 0), excluded.last_seen_at),
+            last_seen_at = CASE
+              WHEN excluded.online_status = 'offline' AND excluded.last_seen_at > 0 THEN excluded.last_seen_at
+              ELSE MAX(COALESCE(devices.last_seen_at, 0), excluded.last_seen_at)
+            END,
             raw_meta_json = excluded.raw_meta_json,
             updated_at = excluded.updated_at
         `)
