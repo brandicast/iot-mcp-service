@@ -14,6 +14,8 @@ export interface PhilioConfig {
   queueMaxRetries: number;
   syncIntervalMs: number;
   importGatewayNames: boolean;
+  plugInOfflineMissCount: number;
+  plugInReprobeIntervalMs: number;
 }
 
 const PhilioEnvSchema = z.object({
@@ -35,7 +37,9 @@ const PhilioEnvSchema = z.object({
   PHILIO_IMPORT_GATEWAY_NAMES: z
     .string()
     .optional()
-    .transform((v) => (v === undefined ? true : v.toLowerCase() !== 'false' && v !== '0'))
+    .transform((v) => (v === undefined ? true : v.toLowerCase() !== 'false' && v !== '0')),
+  PHILIO_PLUGIN_OFFLINE_MISS_COUNT: z.coerce.number().int().min(1).max(10).default(2),
+  PHILIO_PLUGIN_REPROBE_INTERVAL_MS: z.coerce.number().int().min(0).default(900_000)
 });
 
 /**
@@ -56,6 +60,8 @@ export function loadPhilioConfig(env: NodeJS.ProcessEnv): PhilioConfig {
     tcpMaxBufferBytes: parsed.PHILIO_TCP_MAX_BUFFER_BYTES,
     queueMaxRetries: parsed.PHILIO_QUEUE_MAX_RETRIES,
     syncIntervalMs: parsed.PHILIO_SYNC_INTERVAL_MS,
-    importGatewayNames: parsed.PHILIO_IMPORT_GATEWAY_NAMES
+    importGatewayNames: parsed.PHILIO_IMPORT_GATEWAY_NAMES,
+    plugInOfflineMissCount: parsed.PHILIO_PLUGIN_OFFLINE_MISS_COUNT,
+    plugInReprobeIntervalMs: parsed.PHILIO_PLUGIN_REPROBE_INTERVAL_MS
   };
 }

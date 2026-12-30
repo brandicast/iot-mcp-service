@@ -4,6 +4,7 @@ import type {
   NormalizedDeviceSnapshot,
   NormalizedEvent,
   NormalizedMeterData,
+  OnlineStatus,
   PowerSource,
   RoutineAction,
   RoutineScheduleSpec,
@@ -698,6 +699,47 @@ export function parseJsonGetAllMetadata(
   return { roomByUid, targetNames, scenes, routines };
 }
 
+export const PLUG_IN_SWITCH_PRODUCT_CODES = new Set<string>(['01010128']);
+
+export function parseChannelLastBeatMs(
+  rawDevice: RawPhilioDevice,
+  channelId?: string
+): number | null {
+  const rawChannels = Array.isArray(rawDevice.channel) ? rawDevice.channel : [];
+  const targets =
+    channelId !== undefined
+      ? rawChannels.filter((c) => String(c.chid ?? 0) === channelId)
+      : rawChannels;
+
+  let maxMs: number | null = null;
+  for (const ch of targets) {
+    const rawBeat = ch.lastbeattime_utc ?? ch.lastbeattime;
+    const ms = toEpochMs(rawBeat, 0);
+    if (ms > 0 && (maxMs === null || ms > maxMs)) {
+      maxMs = ms;
+    }
+  }
+  return maxMs;
+}
+
+export function parsePlugInReportIntervalMs(
+  param1Raw: number | null,
+  param2Raw: number | null,
+  fallbackMs = 3_600_000
+): number {
+  const candidates: number[] = [];
+  if (param1Raw !== null && Number.isFinite(param1Raw) && param1Raw > 0) {
+    candidates.push(param1Raw * 5_000);
+  }
+  if (param2Raw !== null && Number.isFinite(param2Raw) && param2Raw > 0) {
+    candidates.push(param2Raw * 600_000);
+  }
+  if (candidates.length === 0) {
+    return fallbackMs;
+  }
+  return Math.max(60_000, Math.min(...candidates));
+}
+
 export function decodeDeviceSnapshot(params: {
   gatewayMac: string;
   interfaceUid?: number;
@@ -706,8 +748,11 @@ export function decodeDeviceSnapshot(params: {
   metadata?: GatewayMetadata;
   importNames?: boolean;
   nowMs?: number;
+  onlineStatus?: OnlineStatus;
+  extraMeta?: Record<string, unknown>;
 }): NormalizedDeviceSnapshot {
   const now = params.nowMs ?? Date.now();
+  const onlineStatus: OnlineStatus = params.onlineStatus ?? 'online';
   const mac = normalizeMac(params.gatewayMac);
   const uid = params.rawDevice.uid;
   const externalId = `${mac}:${uid}`;
@@ -729,7 +774,8 @@ export function decodeDeviceSnapshot(params: {
 
   const channels: NormalizedChannelSnapshot[] = usableChannels.map((ch) => {
     const capability = functionTypeToCapability(ch.functype ?? 0, ch.ctrltype ?? 0);
-    const meter = decodeMeter(ch.meter);
+    const decodedMeter = decodeMeter(ch.meter);
+    const meter = onlineStatus === 'offline' ? undefined : decodedMeter;
     const reportAt = toEpochMs(ch.lastbeattime_utc ?? ch.lastbeattime, latestReportAt);
     if (reportAt > latestReportAt) latestReportAt = reportAt;
 
@@ -739,8 +785,8 @@ export function decodeDeviceSnapshot(params: {
 
     if (capability === 'switch') {
       stateText = (ch.basicvalue ?? 0) > 0 ? 'on' : 'off';
-      if (meter?.watt !== undefined) {
-        numericValue = meter.watt;
+      if (decodedMeter?.watt !== undefined) {
+        numericValue = decodedMeter.watt;
         unit = 'W';
       } else {
         numericValue = (ch.basicvalue ?? 0) > 0 ? 1 : 0;
@@ -758,9 +804,9 @@ export function decodeDeviceSnapshot(params: {
       const triggered = (ch.basicvalue ?? ch.sensorstate ?? 0) > 0;
       stateText = triggered ? 'triggered' : 'idle';
       numericValue = triggered ? 1 : 0;
-    } else if (capability === 'power_meter' && meter) {
-      numericValue = meter.watt ?? meter.kwh ?? null;
-      unit = meter.watt !== undefined ? 'W' : meter.kwh !== undefined ? 'kWh' : null;
+    } else if (capability === 'power_meter' && decodedMeter) {
+      numericValue = decodedMeter.watt ?? decodedMeter.kwh ?? null;
+      unit = decodedMeter.watt !== undefined ? 'W' : decodedMeter.kwh !== undefined ? 'kWh' : null;
       stateText = numericValue !== null && unit ? `${numericValue} ${unit}` : 'meter';
     } else {
       const decoded = decodeSensorValue(ch.functype, ch.sensorvalue, ch.sensorunit);
@@ -811,7 +857,8 @@ export function decodeDeviceSnapshot(params: {
     home_id: params.rawDevice.home_id ?? null,
     rssi: params.rawDevice.rssi ?? null,
     serial: params.rawDevice.serial ?? null,
-    lasttampertime_utc: params.rawDevice.lasttampertime_utc ?? null
+    lasttampertime_utc: params.rawDevice.lasttampertime_utc ?? null,
+    ...(params.extraMeta ?? {})
   };
 
   return {
@@ -826,7 +873,7 @@ export function decodeDeviceSnapshot(params: {
     powerSource: bat.powerSource,
     batteryLevel: bat.batteryLevel,
     lowBattery: bat.lowBattery,
-    onlineStatus: 'online',
+    onlineStatus,
     lastSeenAt: latestReportAt,
     rawMetaJson: JSON.stringify(rawMeta),
     channels

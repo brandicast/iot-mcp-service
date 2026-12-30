@@ -6,6 +6,7 @@ import type {
   DeviceRecord,
   EnergySampleRecord,
   HomeRecord,
+  OnlineStatus,
   ProviderHealthStatus,
   RoutineKind,
   RoutineSummary,
@@ -365,6 +366,7 @@ export class QueryService {
       capability: 'switch' | 'dimmer';
       state: 'on' | 'off';
       stateText: string;
+      onlineStatus: OnlineStatus;
       watt: number | null;
       lastSeenAt: number | null;
     }>;
@@ -388,6 +390,7 @@ export class QueryService {
       capability: 'switch' | 'dimmer';
       state: 'on' | 'off';
       stateText: string;
+      onlineStatus: OnlineStatus;
       watt: number | null;
       lastSeenAt: number | null;
     }> = [];
@@ -420,6 +423,7 @@ export class QueryService {
           const isOn =
             (ch.basicValue !== null && ch.basicValue > 0) ||
             ch.stateText.toLowerCase() === 'on';
+          const isOffline = d.onlineStatus === 'offline';
           switches.push({
             deviceId: d.deviceId,
             name,
@@ -428,10 +432,11 @@ export class QueryService {
             capability: ch.capability,
             state: isOn ? 'on' : 'off',
             stateText: ch.stateText,
-            watt: ch.unit === 'W' ? ch.numericValue : null,
+            onlineStatus: d.onlineStatus,
+            watt: isOffline ? null : (ch.unit === 'W' ? ch.numericValue : null),
             lastSeenAt: d.lastSeenAt
           });
-          if (isOn) {
+          if (isOn && !isOffline) {
             activeSwitches.push({
               deviceId: d.deviceId,
               name,

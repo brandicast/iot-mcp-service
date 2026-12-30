@@ -4,6 +4,7 @@ import type {
   DeviceIdentity,
   NormalizedChannelSnapshot,
   NormalizedDeviceSnapshot,
+  OnlineStatus,
   ProviderHealthStatus,
   RoutineSummary,
   SceneSummary
@@ -12,16 +13,19 @@ import type { IoTProvider, ProviderEventSink } from '../../domain/provider.js';
 import { GatewayError } from '../../shared/errors.js';
 import type { Logger } from '../../shared/logger.js';
 import { toEpochMs } from '../../shared/time.js';
-import { normalizeMac } from '../../shared/validation.js';
+import { normalizeMac, normalizeProductCode } from '../../shared/validation.js';
 import { PhilioCgiClient } from './cgi-client.js';
 import { PhilioCommandQueue } from './command-queue.js';
 import type { PhilioConfig } from './config.js';
 import {
+  PLUG_IN_SWITCH_PRODUCT_CODES,
   decodeDeviceSnapshot,
   decodeEventLogEntry,
   decodeMacroEventEntry,
   isCorruptedPhilioMeter,
+  parseChannelLastBeatMs,
   parseJsonGetAllMetadata,
+  parsePlugInReportIntervalMs,
   type GatewayMetadata,
   type RawPhilioDevice,
   type RawPhilioEventLogEntry,
@@ -37,6 +41,9 @@ export interface PhilioProviderDeps {
   postSwitchRefreshDelayMs?: number;
   corruptedMeterPollDelayMs?: number;
   corruptedMeterVerifyCooldownMs?: number;
+  plugInPollDelayMs?: number;
+  plugInOfflineMissCount?: number;
+  plugInReprobeIntervalMs?: number;
 }
 
 interface CorruptedMeterState {
@@ -47,6 +54,21 @@ interface CorruptedMeterState {
   lastVerifyAt: number;
   verifyInFlight: boolean;
   suppressEventsUntilMs: number;
+}
+
+interface PlugInHealthState {
+  uid: number;
+  deviceId: string;
+  channelId: string;
+  productCode: string;
+  reportIntervalMs: number;
+  configFetched: boolean;
+  lastSeenAt: number;
+  lastRawBeatAt: number | null;
+  onlineStatus: OnlineStatus;
+  isFailNode: boolean;
+  lastProbeAt: number;
+  probeInFlight: boolean;
 }
 
 /**
@@ -64,7 +86,11 @@ export class PhilioProvider implements IoTProvider {
   private readonly postSwitchRefreshDelayMs: number;
   private readonly corruptedMeterPollDelayMs: number;
   private readonly corruptedMeterVerifyCooldownMs: number;
+  private readonly plugInPollDelayMs: number;
+  private readonly plugInOfflineMissCount: number;
+  private readonly plugInReprobeIntervalMs: number;
   private readonly corruptedMeterState = new Map<number, CorruptedMeterState>();
+  private readonly plugInHealthState = new Map<number, PlugInHealthState>();
 
   private eventSink: ProviderEventSink | null = null;
   private gatewayMac = '000000000000';
@@ -123,6 +149,11 @@ export class PhilioProvider implements IoTProvider {
     this.postSwitchRefreshDelayMs = deps.postSwitchRefreshDelayMs ?? 500;
     this.corruptedMeterPollDelayMs = deps.corruptedMeterPollDelayMs ?? 250;
     this.corruptedMeterVerifyCooldownMs = deps.corruptedMeterVerifyCooldownMs ?? 15_000;
+    this.plugInPollDelayMs = deps.plugInPollDelayMs ?? 1500;
+    this.plugInOfflineMissCount =
+      deps.plugInOfflineMissCount ?? deps.config.plugInOfflineMissCount;
+    this.plugInReprobeIntervalMs =
+      deps.plugInReprobeIntervalMs ?? deps.config.plugInReprobeIntervalMs;
   }
 
   setEventSink(sink: ProviderEventSink): void {
@@ -199,8 +230,64 @@ export class PhilioProvider implements IoTProvider {
 
     const rawDevices = Array.isArray(devRes.device) ? devRes.device : [];
     const now = Date.now();
+    const snapshots: NormalizedDeviceSnapshot[] = [];
+    let needsImmediatePlugInCheck = false;
 
-    const snapshots = rawDevices.map((rawDevice) => {
+    for (const rawDevice of rawDevices) {
+      const productCode = normalizeProductCode(rawDevice.code);
+      if (productCode && PLUG_IN_SWITCH_PRODUCT_CODES.has(productCode)) {
+        const channelId = String(rawDevice.channel?.[0]?.chid ?? 0);
+        const rawBeatAt = parseChannelLastBeatMs(rawDevice, channelId);
+        const prev = this.plugInHealthState.get(rawDevice.uid);
+        const failNode = await this.readPlugInFailNode(rawDevice.uid);
+        let reportIntervalMs = prev?.reportIntervalMs ?? 3_600_000;
+        let configFetched = prev?.configFetched ?? false;
+
+        if (!prev || !prev.configFetched) {
+          const cfg = await this.readPlugInReportInterval(rawDevice.uid);
+          if (cfg.fetched) {
+            reportIntervalMs = cfg.intervalMs;
+            configFetched = true;
+          }
+        }
+
+        const isFailNode = failNode === true;
+        const onlineStatus: OnlineStatus = isFailNode ? 'offline' : 'online';
+        const lastRawBeatAt =
+          rawBeatAt !== null
+            ? Math.max(prev?.lastRawBeatAt ?? 0, rawBeatAt)
+            : (prev?.lastRawBeatAt ?? null);
+        const lastSeenAt = Math.max(prev?.lastSeenAt ?? 0, rawBeatAt ?? now);
+        const deviceId = `philio:${this.gatewayMac}:${rawDevice.uid}`;
+
+        const plugState: PlugInHealthState = {
+          uid: rawDevice.uid,
+          deviceId,
+          channelId,
+          productCode,
+          reportIntervalMs,
+          configFetched,
+          lastSeenAt,
+          lastRawBeatAt,
+          onlineStatus,
+          isFailNode,
+          lastProbeAt: isFailNode ? now : (prev?.lastProbeAt ?? 0),
+          probeInFlight: prev?.probeInFlight ?? false
+        };
+        this.plugInHealthState.set(rawDevice.uid, plugState);
+
+        if (
+          onlineStatus === 'online' &&
+          rawBeatAt !== null &&
+          now - rawBeatAt >= this.plugInOfflineMissCount * reportIntervalMs
+        ) {
+          needsImmediatePlugInCheck = true;
+        }
+
+        snapshots.push(this.buildPlugInSnapshot(rawDevice, plugState, now));
+        continue;
+      }
+
       const snap = decodeDeviceSnapshot({
         gatewayMac: this.gatewayMac,
         interfaceUid: this.interfaceUid,
@@ -218,11 +305,15 @@ export class PhilioProvider implements IoTProvider {
           ch.unit = 'W';
         }
       }
-      return snap;
-    });
+      snapshots.push(snap);
+    }
 
     for (const snap of snapshots) {
       this.eventSink?.ingestSnapshot(snap);
+    }
+
+    if (needsImmediatePlugInCheck) {
+      await this.checkPlugInLiveness(now);
     }
 
     // One-time startup calibration for devices whose Gateway meter struct is corrupted (e.g. PAN03)
@@ -251,6 +342,10 @@ export class PhilioProvider implements IoTProvider {
       return null;
     }
     const uid = parseUidFromExternalId(device.externalId);
+    if (this.plugInHealthState.has(uid)) {
+      return this.probePlugInLiveness(uid, { sendGetSwitch: false });
+    }
+
     const devRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
     const rawDev = devRes.device?.[0];
     if (!rawDev) return null;
@@ -607,6 +702,37 @@ export class PhilioProvider implements IoTProvider {
       receivedAtMs
     });
 
+    const plugState = this.plugInHealthState.get(entry.uid);
+    if (plugState) {
+      if (normalized.occurredAt <= plugState.lastSeenAt) {
+        if (plugState.onlineStatus === 'offline') {
+          normalized.skipDeviceUpsert = true;
+        }
+      } else {
+        plugState.lastSeenAt = normalized.occurredAt;
+        plugState.lastRawBeatAt = Math.max(plugState.lastRawBeatAt ?? 0, normalized.occurredAt);
+        if (plugState.onlineStatus === 'offline') {
+          plugState.onlineStatus = 'online';
+          plugState.isFailNode = false;
+          this.logger.info('Plug-in switch recovered via live event', {
+            uid: entry.uid,
+            deviceId: plugState.deviceId,
+            occurredAt: normalized.occurredAt
+          });
+          if (!plugState.configFetched) {
+            void this.readPlugInReportInterval(entry.uid)
+              .then((cfg) => {
+                if (cfg.fetched) {
+                  plugState.reportIntervalMs = cfg.intervalMs;
+                  plugState.configFetched = true;
+                }
+              })
+              .catch(() => undefined);
+          }
+        }
+      }
+    }
+
     this.eventSink?.ingestEvent(normalized);
   }
 
@@ -844,9 +970,206 @@ export class PhilioProvider implements IoTProvider {
     }
   }
 
+  async checkPlugInLiveness(nowMs = Date.now()): Promise<void> {
+    for (const state of this.plugInHealthState.values()) {
+      if (state.probeInFlight) continue;
+      const missThresholdMs = this.plugInOfflineMissCount * state.reportIntervalMs;
+      const shouldProbeOnline =
+        state.onlineStatus === 'online' &&
+        state.lastRawBeatAt !== null &&
+        nowMs - state.lastSeenAt >= missThresholdMs &&
+        (state.lastProbeAt === 0 || nowMs - state.lastProbeAt >= this.plugInReprobeIntervalMs);
+      const shouldReprobeOffline =
+        state.onlineStatus === 'offline' &&
+        this.plugInReprobeIntervalMs > 0 &&
+        nowMs - state.lastProbeAt >= this.plugInReprobeIntervalMs;
+
+      if (shouldProbeOnline || shouldReprobeOffline) {
+        await this.probePlugInLiveness(state.uid, { sendGetSwitch: true, nowMs });
+      }
+    }
+  }
+
+  private async readPlugInFailNode(uid: number): Promise<boolean | null> {
+    try {
+      const res = await this.cgi.sdkCommand({ cmd: 'isfailnode', uid });
+      const val = res.control?.val;
+      if (val === 1 || val === '1') return true;
+      if (val === 0 || val === '0') return false;
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  private async readPlugInReportInterval(
+    uid: number
+  ): Promise<{ intervalMs: number; fetched: boolean }> {
+    const readKey = async (key: string): Promise<number | null> => {
+      try {
+        const res = await this.cgi.sdkCommand({
+          cmd: 'getconfig',
+          uid,
+          datas: [{ key }]
+        });
+        const ctrlDatas = res.control?.datas;
+        const rootDatas = (res as { datas?: unknown }).datas;
+        const datas = Array.isArray(ctrlDatas)
+          ? ctrlDatas
+          : Array.isArray(rootDatas)
+            ? rootDatas
+            : [];
+        const raw = (datas[0] as { val?: unknown } | undefined)?.val;
+        if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+        const num = Number(raw);
+        return Number.isFinite(num) ? num : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const p1 = await readKey('1');
+    const p2 = await readKey('2');
+    const fetched = p1 !== null || p2 !== null;
+    return {
+      intervalMs: parsePlugInReportIntervalMs(p1, p2),
+      fetched
+    };
+  }
+
+  private buildPlugInSnapshot(
+    rawDevice: RawPhilioDevice,
+    state: PlugInHealthState,
+    nowMs: number
+  ): NormalizedDeviceSnapshot {
+    return decodeDeviceSnapshot({
+      gatewayMac: this.gatewayMac,
+      interfaceUid: this.interfaceUid,
+      homeId: this.homeId,
+      rawDevice,
+      metadata: this.cachedMetadata,
+      importNames: this.config.importGatewayNames,
+      nowMs,
+      onlineStatus: state.onlineStatus,
+      extraMeta: {
+        isFailNode: state.isFailNode,
+        reportIntervalSec: Math.round(state.reportIntervalMs / 1000)
+      }
+    });
+  }
+
+  private async probePlugInLiveness(
+    uid: number,
+    opts: { sendGetSwitch: boolean; nowMs?: number }
+  ): Promise<NormalizedDeviceSnapshot | null> {
+    const state = this.plugInHealthState.get(uid);
+    if (!state || state.probeInFlight) return null;
+
+    state.probeInFlight = true;
+    try {
+      let failNode: boolean | null = null;
+      let rawDev: RawPhilioDevice | undefined;
+
+      await this.queue.enqueue(`probe-plugin:${uid}`, async () => {
+        if (opts.sendGetSwitch) {
+          const chid = Number(state.channelId) || 0;
+          await this.cgi.sdkCommand({ cmd: 'getswitch', uid, chid }).catch(() => null);
+          if (this.plugInPollDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, this.plugInPollDelayMs));
+          }
+        }
+        failNode = await this.readPlugInFailNode(uid);
+        const devRes = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
+        rawDev = devRes.device?.[0];
+      });
+
+      const now = opts.nowMs ?? Date.now();
+      const newRawBeatAt = rawDev ? parseChannelLastBeatMs(rawDev, state.channelId) : null;
+      const advanced =
+        newRawBeatAt !== null &&
+        (state.lastRawBeatAt === null || newRawBeatAt > state.lastRawBeatAt);
+      const staleByMiss =
+        newRawBeatAt !== null &&
+        now - newRawBeatAt >= this.plugInOfflineMissCount * state.reportIntervalMs;
+
+      const prevStatus = state.onlineStatus;
+      let nextOnline: OnlineStatus;
+      if (failNode === true) {
+        nextOnline = 'offline';
+      } else if (advanced) {
+        nextOnline = 'online';
+      } else if (staleByMiss) {
+        nextOnline = 'offline';
+      } else if (failNode === false) {
+        nextOnline = 'online';
+      } else {
+        nextOnline = state.onlineStatus;
+      }
+
+      state.lastProbeAt = now;
+      state.onlineStatus = nextOnline;
+      state.isFailNode = nextOnline === 'offline';
+      if (newRawBeatAt !== null) {
+        state.lastRawBeatAt = Math.max(state.lastRawBeatAt ?? 0, newRawBeatAt);
+      }
+
+      if (nextOnline === 'online') {
+        state.lastSeenAt = Math.max(state.lastSeenAt, newRawBeatAt ?? now);
+        if (prevStatus === 'offline') {
+          await this.queue
+            .enqueue(`recover-plugin:${uid}`, async () => {
+              await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 0 }).catch(() => null);
+              await this.cgi.sdkCommand({ cmd: 'getmeter', uid, val: 2 }).catch(() => null);
+              if (this.plugInPollDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, Math.min(this.plugInPollDelayMs, 500)));
+              }
+              const refreshed = await this.cgi.sdkCommand({ cmd: 'getdevice', uid });
+              if (refreshed.device?.[0]) {
+                rawDev = refreshed.device[0];
+              }
+            })
+            .catch(() => null);
+
+          if (!state.configFetched) {
+            const cfg = await this.readPlugInReportInterval(uid);
+            if (cfg.fetched) {
+              state.reportIntervalMs = cfg.intervalMs;
+              state.configFetched = true;
+            }
+          }
+        }
+      }
+
+      if (prevStatus !== nextOnline) {
+        this.logger.info('Plug-in switch liveness status changed', {
+          uid,
+          deviceId: state.deviceId,
+          from: prevStatus,
+          to: nextOnline,
+          failNode,
+          lastRawBeatAt: state.lastRawBeatAt
+        });
+      }
+
+      if (!rawDev) return null;
+      const snap = this.buildPlugInSnapshot(rawDev, state, now);
+      this.eventSink?.ingestSnapshot(snap);
+      return snap;
+    } catch (err) {
+      this.logger.warn('Plug-in switch liveness probe failed', {
+        uid,
+        error: err instanceof Error ? err.message : String(err)
+      });
+      return null;
+    } finally {
+      state.probeInFlight = false;
+    }
+  }
+
   private async periodicCheck(): Promise<void> {
     try {
       await this.catchUpEvents();
+      await this.checkPlugInLiveness();
       const status = await this.cgi.getGatewayStatus();
       this.gatewayUptime = status.uptime;
       this.gatewayMemusage = status.memusage;

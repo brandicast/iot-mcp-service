@@ -1,4 +1,4 @@
-import type { EnergyCounterRecord, EnergySampleRecord } from '../domain/models.js';
+import type { EnergyCounterRecord, EnergySampleRecord, OnlineStatus } from '../domain/models.js';
 import type { SqliteDatabase } from './sqlite.js';
 
 export interface EnergySummaryItem {
@@ -7,6 +7,7 @@ export interface EnergySummaryItem {
   deviceName: string;
   room: string | null;
   homeId: string;
+  onlineStatus: OnlineStatus;
   periodKwh: number;
   avgWatt: number | null;
   maxWatt: number | null;
@@ -186,6 +187,7 @@ export class EnergyRepository {
           COALESCE(NULLIF(TRIM(d.alias), ''), d.model_name, d.device_id) AS device_name,
           d.room,
           d.home_id,
+          d.online_status,
           COALESCE(agg.period_kwh, 0) AS period_kwh,
           agg.avg_watt,
           agg.max_watt,
@@ -217,6 +219,7 @@ export class EnergyRepository {
       device_name: string;
       room: string | null;
       home_id: string;
+      online_status: OnlineStatus;
       period_kwh: number;
       avg_watt: number | null;
       max_watt: number | null;
@@ -230,24 +233,28 @@ export class EnergyRepository {
       sample_count: number;
     }>;
 
-    return rows.map((r) => ({
-      deviceId: r.device_id,
-      channelId: r.channel_id,
-      deviceName: r.device_name,
-      room: r.room,
-      homeId: r.home_id,
-      periodKwh: Number(r.period_kwh.toFixed(4)),
-      avgWatt: r.avg_watt !== null ? Number(r.avg_watt.toFixed(2)) : null,
-      maxWatt: r.max_watt !== null ? Number(r.max_watt.toFixed(2)) : null,
-      latestWatt: r.latest_watt,
-      latestVoltage: r.latest_voltage,
-      latestCurrentMa: r.latest_current_ma,
-      latestPf: r.latest_pf,
-      lifetimeKwh: Number(r.lifetime_kwh.toFixed(4)),
-      resetCount: r.reset_count,
-      lastResetAt: r.last_reset_at,
-      sampleCount: r.sample_count
-    }));
+    return rows.map((r) => {
+      const isOffline = r.online_status === 'offline';
+      return {
+        deviceId: r.device_id,
+        channelId: r.channel_id,
+        deviceName: r.device_name,
+        room: r.room,
+        homeId: r.home_id,
+        onlineStatus: r.online_status,
+        periodKwh: Number(r.period_kwh.toFixed(4)),
+        avgWatt: r.avg_watt !== null ? Number(r.avg_watt.toFixed(2)) : null,
+        maxWatt: r.max_watt !== null ? Number(r.max_watt.toFixed(2)) : null,
+        latestWatt: isOffline ? null : r.latest_watt,
+        latestVoltage: isOffline ? null : r.latest_voltage,
+        latestCurrentMa: isOffline ? null : r.latest_current_ma,
+        latestPf: isOffline ? null : r.latest_pf,
+        lifetimeKwh: Number(r.lifetime_kwh.toFixed(4)),
+        resetCount: r.reset_count,
+        lastResetAt: r.last_reset_at,
+        sampleCount: r.sample_count
+      };
+    });
   }
 
   getSeries(params: {

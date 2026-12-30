@@ -322,8 +322,10 @@ function renderDevicesGrid() {
     .map((d) => {
       const title = d.alias || d.modelName || d.deviceId;
       const roomLabel = d.room || '未分類';
-      const powerBadge =
-        d.powerSource === 'ac'
+      const isOffline = d.onlineStatus === 'offline';
+      const powerBadge = isOffline
+        ? '<span class="badge danger" title="插座已離線或未插電">⚡ 已離線</span>'
+        : d.powerSource === 'ac'
           ? '<span class="badge ok">⚡ AC</span>'
           : d.powerSource === 'battery'
             ? `<span class="badge ${d.lowBattery ? 'danger' : ''}">🔋 ${d.batteryLevel ?? '?'}%</span>`
@@ -338,6 +340,13 @@ function renderDevicesGrid() {
 
       const switchStatusHtml = switchChannels
         .map((ch) => {
+          if (isOffline) {
+            const wasOn =
+              ch.capability === 'dimmer'
+                ? (ch.numericValue ?? 0) > 0
+                : (ch.basicValue ?? 0) > 0 || ch.stateText === 'on';
+            return `<span class="status-pill is-offline"><span class="dot"></span>CH${escapeHtml(ch.channelId)} 已離線 / 未插電</span><span class="badge" title="斷電前最後已知開關狀態">斷電前: ${wasOn ? 'ON' : 'OFF'}</span>`;
+          }
           if (ch.capability === 'dimmer') {
             const lvl = ch.numericValue ?? 0;
             const isOn = lvl > 0;
@@ -348,7 +357,7 @@ function renderDevicesGrid() {
         })
         .join('');
 
-      const staleWarnHtml = isStaleAc
+      const staleWarnHtml = !isOffline && isStaleAc
         ? '<span class="badge warn" title="裝置超過24小時未回報，狀態可能過期">⚠ 狀態待確認</span>'
         : '';
 
@@ -361,7 +370,7 @@ function renderDevicesGrid() {
           if (ch.capability === 'switch') {
             const counter = d.energyCounters.find((c) => c.channelId === ch.channelId);
             const pills = [];
-            if (ch.numericValue !== null && ch.unit === 'W') {
+            if (!isOffline && ch.numericValue !== null && ch.unit === 'W') {
               pills.push(`<span class="metric-pill">功率 <strong>${ch.numericValue} W</strong></span>`);
             }
             if (counter) {
@@ -377,20 +386,21 @@ function renderDevicesGrid() {
         .map((ch) => {
           const isOn = (ch.basicValue ?? 0) > 0 || ch.stateText === 'on';
           const isPending = state.pendingCommands.has(`${d.deviceId}:${ch.channelId}`);
+          const offlineHint = '裝置已離線，插上電源後可點擊 ↻ 立即重新偵測';
           if (ch.capability === 'dimmer') {
             const lvl = ch.numericValue ?? 0;
             return `<div class="switch-control-row">
               <span>CH${escapeHtml(ch.channelId)} 調光 ${lvl}%</span>
-              <input type="range" min="0" max="100" value="${lvl}" data-dimmer="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" />
+              <input type="range" min="0" max="100" value="${lvl}" ${isOffline ? `disabled title="${offlineHint}"` : ''} data-dimmer="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" />
             </div>`;
           }
           return `<div class="switch-control-row">
-            <label class="ios-switch ${isPending ? 'is-pending' : ''}" title="${isOn ? '點擊關閉' : '點擊開啟'}">
-              <input type="checkbox" ${isOn ? 'checked' : ''} data-ios-toggle="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" aria-label="Toggle ${escapeHtml(title)} CH${escapeHtml(ch.channelId)}" />
+            <label class="ios-switch ${isPending ? 'is-pending' : ''}" title="${isOffline ? offlineHint : (isOn ? '點擊關閉' : '點擊開啟')}">
+              <input type="checkbox" ${isOn ? 'checked' : ''} ${isOffline ? 'disabled' : ''} data-ios-toggle="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" aria-label="Toggle ${escapeHtml(title)} CH${escapeHtml(ch.channelId)}" />
               <span class="ios-slider"></span>
             </label>
-            <button class="btn btn-xs ${isOn ? 'btn-on' : 'btn-outline'}" data-cmd-switch="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" data-state="on" type="button">開</button>
-            <button class="btn btn-xs ${!isOn ? 'btn-off' : 'btn-outline'}" data-cmd-switch="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" data-state="off" type="button">關</button>
+            <button class="btn btn-xs ${isOn ? 'btn-on' : 'btn-outline'}" ${isOffline ? `disabled title="${offlineHint}"` : ''} data-cmd-switch="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" data-state="on" type="button">開</button>
+            <button class="btn btn-xs ${!isOn ? 'btn-off' : 'btn-outline'}" ${isOffline ? `disabled title="${offlineHint}"` : ''} data-cmd-switch="${escapeHtml(d.deviceId)}" data-ch="${escapeHtml(ch.channelId)}" data-state="off" type="button">關</button>
             ${isPending ? '<span class="device-meta">傳送中...</span>' : ''}
           </div>`;
         })
@@ -401,7 +411,7 @@ function renderDevicesGrid() {
           ? `<button class="btn btn-xs btn-outline" data-refresh="${escapeHtml(d.deviceId)}" type="button" title="主動查詢裝置最新狀態">↻</button>`
           : '<span class="device-meta">休眠裝置</span>';
 
-      return `<article class="device-card">
+      return `<article class="device-card${isOffline ? ' is-offline' : ''}">
         <div class="device-head">
           <div>
             <div class="device-title">${escapeHtml(title)}</div>
@@ -480,9 +490,13 @@ async function loadEnergyTab() {
             item.latestVoltage !== null || item.latestCurrentMa !== null
               ? `${item.latestVoltage ?? '-'} V / ${item.latestCurrentMa ?? '-'} mA`
               : '-';
+          const liveWattCell =
+            item.onlineStatus === 'offline'
+              ? '<span class="badge danger">已離線</span>'
+              : `${item.latestWatt ?? '-'} W`;
           return `<tr>
             <td><strong>${escapeHtml(item.deviceName)}</strong><div class="device-meta">${escapeHtml(item.room || '未分類')} (CH${escapeHtml(item.channelId)})</div></td>
-            <td>${item.latestWatt ?? '-'} W</td>
+            <td>${liveWattCell}</td>
             <td>${vc}</td>
             <td>${item.periodKwh}</td>
             <td>${m ? m.periodKwh : 0}</td>

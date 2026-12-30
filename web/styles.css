@@ -300,6 +300,15 @@ body {
   border-color: rgba(184, 208, 237, 0.45);
 }
 
+.device-card.is-offline {
+  opacity: 0.78;
+  border-color: rgba(248, 113, 113, 0.42);
+}
+
+.device-card.is-offline:hover {
+  border-color: rgba(248, 113, 113, 0.65);
+}
+
 .kpi-card {
   border-top: 2px solid rgba(157, 140, 86, 0.72);
 }
@@ -417,6 +426,12 @@ body {
   filter: brightness(1.14);
 }
 
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: none;
+}
+
 .btn-sm {
   padding: 5px 10px;
   font-size: 0.8rem;
@@ -494,6 +509,17 @@ body {
   background: var(--slate);
 }
 
+.status-pill.is-offline {
+  color: #fecaca;
+  border-color: rgba(248, 113, 113, 0.55);
+  background: rgba(248, 113, 113, 0.16);
+}
+
+.status-pill.is-offline .dot {
+  background: var(--danger);
+  box-shadow: 0 0 6px var(--danger);
+}
+
 .switch-control-row {
   display: flex;
   flex-wrap: wrap;
@@ -549,6 +575,11 @@ body {
 
 .ios-switch.is-pending .ios-slider {
   opacity: 0.6;
+}
+
+.ios-switch input:disabled + .ios-slider {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .btn-xs {

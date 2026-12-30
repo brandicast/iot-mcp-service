@@ -259,6 +259,13 @@ export class DeviceRepository {
               ELSE devices.low_battery
             END,
             online_status = COALESCE(excluded.online_status, devices.online_status),
+            raw_meta_json = CASE
+              WHEN excluded.online_status = 'online'
+                AND json_valid(devices.raw_meta_json)
+                AND json_extract(devices.raw_meta_json, '$.isFailNode') = 1
+              THEN json_set(devices.raw_meta_json, '$.isFailNode', json('false'))
+              ELSE devices.raw_meta_json
+            END,
             last_seen_at = MAX(COALESCE(devices.last_seen_at, 0), excluded.last_seen_at),
             updated_at = excluded.updated_at
         `)
